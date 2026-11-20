@@ -3322,8 +3322,28 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 	return -1;
 }
 
+/* GL ES 2.0 ignores glUniform*v with count > 1 on a uniform that is not an
+ * array (GL_INVALID_OPERATION) and writes at most the elements an array has
+ * left.  Writing all of them overran the program's uniform buffer into the
+ * next heap block (Mirror's Edge passes count 3 for its vec3 g_ColourKey and
+ * corrupted the same program's uniform table). */
+static inline GLsizei vgl_uniform_count(const uniform *u, uint32_t offs, GLsizei count) {
+	const uint32_t array_size = sceGxmProgramParameterGetArraySize(u->ptr);
+	if (count > 1 && array_size <= 1)
+		return -1;
+	if (array_size && offs + (uint32_t)count > array_size)
+		return offs < array_size ? (GLsizei)(array_size - offs) : 0;
+	return count;
+}
+
 #define vgl_fill_uniform_data(p, type, size, count) { \
-	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
+	const GLsizei vgl_count = vgl_uniform_count(u, offs, (count)); \
+	if (vgl_count < 0) { \
+		SET_GL_ERROR(GL_INVALID_OPERATION) \
+	} \
+	if (vgl_count == 0) \
+		return; \
+	if (vgl_count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
 		const SceGxmParameterType dst_type = sceGxmProgramParameterGetType(u->ptr); \
 		if (dst_type == type) { \
 			if (u->vptr) { \
@@ -3336,21 +3356,21 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 			} \
 		} else { \
 			if (u->vptr) { \
-				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
+				vglSetUniformData(u->vptr, dst_type, offs, vgl_count, size, p, type); \
 				dirty_shader_vert_unifs = GL_TRUE; \
 			} \
 			if (u->fptr) { \
-				vglSetUniformData(u->fptr, dst_type, offs, count, size, p, type); \
+				vglSetUniformData(u->fptr, dst_type, offs, vgl_count, size, p, type); \
 				dirty_shader_frag_unifs = GL_TRUE; \
 			} \
 		} \
 	} else { \
 		if (u->vptr) { \
-			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
+			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, vgl_count, size, p, type); \
 			dirty_shader_vert_unifs = GL_TRUE; \
 		} \
 		if (u->fptr) { \
-			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
+			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, vgl_count, size, p, type); \
 			dirty_shader_frag_unifs = GL_TRUE; \
 		} \
 	} \
