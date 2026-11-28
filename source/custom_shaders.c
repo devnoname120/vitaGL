@@ -2362,23 +2362,13 @@ static const char pow1_pattern[] = "pow( PerPixelRimTerm, FresnelExponent )";
 static const char pow1_replacement[] = "( PerPixelRimTerm )";
 uint32_t vgl_pow1_stats[4]; // variants built, rejected, draws with variant, draws without
 
+/* glShaderSource: mark fragment shaders that have the expression (state 0: no variant yet). */
 static void pow1_variant_source(shader *s) {
 	if (s->variant_source)
 		vgl_free(s->variant_source);
 	s->variant_source = NULL;
 	s->variant_prog = NULL;
-	s->variant_state = -1;
-	if (s->type != GL_FRAGMENT_SHADER || !s->is_glsl || !strstr(s->source, pow1_pattern))
-		return;
-	s->variant_source = (char *)vglMalloc(s->size + 1);
-	if (!s->variant_source)
-		return;
-	vgl_fast_memcpy(s->variant_source, s->source, s->size + 1);
-	for (char *at = s->variant_source; (at = strstr(at, pow1_pattern)) != NULL; at += sizeof(pow1_pattern) - 1) {
-		vgl_fast_memcpy(at, pow1_replacement, sizeof(pow1_replacement) - 1);
-		memset(at + sizeof(pow1_replacement) - 1, ' ', sizeof(pow1_pattern) - sizeof(pow1_replacement));
-	}
-	s->variant_state = 0;
+	s->variant_state = (s->type == GL_FRAGMENT_SHADER && s->is_glsl && strstr(s->source, pow1_pattern)) ? 0 : -1;
 }
 
 static int pow1_same_parameters(const SceGxmProgram *a, const SceGxmProgram *b) {
@@ -2399,66 +2389,91 @@ static int pow1_same_parameters(const SceGxmProgram *a, const SceGxmProgram *b) 
 	return 1;
 }
 
-/* Compiles the variant (at link, else on first use); 1 when it can be used. The variant source is the
- * GLSL the game passed, so it goes through the translator as the original did at link:
- * second shader of the pair, with the vertex shader's varying bindings (vs->semantics),
- * the translator's global state saved and restored around it. */
-extern binds_map glsl_bindings_map;
-static int pow1_variant_ready(shader *s, shader *vs) {
-	if (s->variant_state)
-		return s->variant_state > 0;
-	s->variant_state = -1;
-	if (!s->variant_source || !s->prog || !vs)
-		return 0;
-	char *source = s->variant_source;
-	s->variant_source = NULL;
-	{
-		shader t = *s;
-		t.source = source;
-		t.size = strlen(source);
-		t.prog = NULL;
-		t.is_glsl = GL_TRUE;
-		const binds_map map_before = glsl_bindings_map;
-		const GLboolean first_before = glsl_is_first_shader;
-		const int ref_before = glsl_current_ref_idx;
-		vgl_fast_memcpy(&glsl_bindings_map, &vs->semantics, sizeof(binds_map));
-		glsl_is_first_shader = GL_FALSE;
-		const GLboolean translated = glsl_translator_process(&t);
-		glsl_bindings_map = map_before;
-		glsl_is_first_shader = first_before;
-		glsl_current_ref_idx = ref_before;
-		if (!translated) {
-			vgl_pow1_stats[1]++;
-			return 0;
-		}
-		source = t.source;
+/* The variant is built where vitaGL builds the original: at link, from the translated
+ * source (same translator state as the original), and cached next to it as raw GXP
+ * (<hash>.p1). A cached original without a cached variant is compiled again instead. */
+static char *pow1_variant_text(const shader *s) {
+	if (s->variant_state != 0 || !s->source || !strstr(s->source, pow1_pattern))
+		return NULL;
+	const size_t len = strlen(s->source);
+	char *text = (char *)vglMalloc(len + 1);
+	if (!text)
+		return NULL;
+	vgl_fast_memcpy(text, s->source, len + 1);
+	for (char *at = text; (at = strstr(at, pow1_pattern)) != NULL; at += sizeof(pow1_pattern) - 1) {
+		vgl_fast_memcpy(at, pow1_replacement, sizeof(pow1_replacement) - 1);
+		memset(at + sizeof(pow1_replacement) - 1, ' ', sizeof(pow1_pattern) - sizeof(pow1_replacement));
 	}
-	uint32_t size = 0;
-	const SceGxmProgram *compiled = shark_compile_shader_extended(source, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
-	vgl_free(source);
-	if (!compiled) {
-		shark_clear_output();
+	return text;
+}
+
+static int pow1_variant_register(shader *s, SceGxmProgram *prog) {
+	if (!s->prog || !pow1_same_parameters(s->prog, prog) || sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, prog, &s->variant_id)) {
+		vgl_free(prog);
+		s->variant_state = -1;
 		vgl_pow1_stats[1]++;
 		return 0;
 	}
-	SceGxmProgram *copy = (SceGxmProgram *)vglMalloc(size);
-	if (copy)
-		vgl_fast_memcpy(copy, compiled, size);
-	shark_clear_output();
-	if (!copy || !pow1_same_parameters(s->prog, copy) || sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, copy, &s->variant_id)) {
-		if (copy)
-			vgl_free(copy);
-		vgl_pow1_stats[1]++;
-		return 0;
-	}
-	s->variant_prog = copy;
+	s->variant_prog = prog;
 	s->variant_state = 1;
 	vgl_pow1_stats[0]++;
 	return 1;
 }
 
+/* After the original compiled from the translated source: compile text (taken before
+ * that compile freed the source), register it, cache it at cache_fname (may be NULL). */
+static void pow1_variant_compile(shader *s, char *text, const char *cache_fname) {
+	if (!text)
+		return;
+	s->variant_state = -1;
+	uint32_t size = 0;
+	const SceGxmProgram *compiled = s->prog ? shark_compile_shader_extended(text, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint) : NULL;
+	vgl_free(text);
+	SceGxmProgram *copy = compiled ? (SceGxmProgram *)vglMalloc(size) : NULL;
+	if (copy)
+		vgl_fast_memcpy(copy, compiled, size);
+	shark_clear_output();
+	const int ok = copy && pow1_variant_register(s, copy);
+	if (!copy)
+		vgl_pow1_stats[1]++;
+	// The cached variant, or an empty file when there is none (no recompiling at every load)
+	if (cache_fname) {
+		SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+		if (f >= 0) {
+			if (ok)
+				sceIoWrite(f, copy, size);
+			sceIoClose(f);
+		}
+	}
+}
+
+/* Cache hit of the original: load the cached variant; 0 when there is none. */
+static int pow1_variant_load(shader *s, const char *cache_fname) {
+	SceUID f = sceIoOpen(cache_fname, SCE_O_RDONLY, 0777);
+	if (f < 0)
+		return 0;
+	SceOff size = sceIoLseek(f, 0, SCE_SEEK_END);
+	SceGxmProgram *prog = NULL;
+	if (size > 0 && size < 0x100000 && sceIoLseek(f, 0, SCE_SEEK_SET) == 0) {
+		prog = (SceGxmProgram *)vglMalloc((size_t)size);
+		if (prog && sceIoRead(f, prog, (SceSize)size) != (int)size) {
+			vgl_free(prog);
+			prog = NULL;
+		}
+	}
+	sceIoClose(f);
+	return prog ? pow1_variant_register(s, prog) : 0;
+}
+
+static int pow1_variant_ready(shader *s) { return s->variant_state > 0; }
+
 /* Draw time: the variant's patched fragment program, or NULL for the original. */
 static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_float) {
+#ifdef INDEX_OPT_DUMP_ON
+	static uint32_t calls;
+	if (!(++calls & 0x3fffu))
+		sceClibPrintf("[pow1] built %u rejected %u used %u not-1 %u\n", vgl_pow1_stats[0], vgl_pow1_stats[1], vgl_pow1_stats[2], vgl_pow1_stats[3]);
+#endif
 	if (!p->fshader || p->fshader->variant_state < 0 || !p->unif_fbuffer)
 		return NULL;
 	if (p->env_word == -2) {
@@ -2478,7 +2493,7 @@ static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_fl
 		vgl_pow1_stats[3]++;
 		return NULL;
 	}
-	if (!pow1_variant_ready(p->fshader, p->vshader))
+	if (!pow1_variant_ready(p->fshader))
 		return NULL;
 	if (!p->v_built || p->vblend_raw != blend_info.raw || p->v_is_fbo_float != is_fbo_float) {
 		p->vblend_raw = blend_info.raw;
@@ -3012,6 +3027,10 @@ void glLinkProgram(GLuint progr) {
 		glsl_sema_mode = VGL_MODE_SHADER_PAIR;
 #ifdef HAVE_SHADER_CACHE
 		char frag_fname[256], vert_fname[256];
+#ifdef HAVE_POW1_VARIANT
+		char pow1_fname[256];
+		pow1_fname[0] = 0;
+#endif
 		int fname_len;
 		char *fname;
 		if (!p->vshader->prog) {
@@ -3040,10 +3059,24 @@ void glLinkProgram(GLuint progr) {
 			uint64_t hash = XXH3_64bits(p->fshader->source, p->fshader->size);
 			uint8_t subdir_hash = hash >> 56;
 			fname_len = sprintf(frag_fname, "%s/f/%02X/%016llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+#ifdef HAVE_POW1_VARIANT
+			sprintf(pow1_fname, "%s/f/%02X/%016llX.p1", vgl_shader_cache_path, subdir_hash, hash);
+#endif
 #ifdef HAVE_LINK_TRACE
 			sceClibPrintf("VGL_LINK fragment_cache_open_begin program=%u\n", (unsigned)progr);
 #endif
 			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
+#ifdef HAVE_POW1_VARIANT
+			// A cached original without its cached variant compiles again below (variant built then)
+			if (f >= 0 && p->fshader->variant_state == 0) {
+				SceUID v = sceIoOpen(pow1_fname, SCE_O_RDONLY, 0777);
+				if (v < 0) {
+					sceIoClose(f);
+					f = -1;
+				} else
+					sceIoClose(v);
+			}
+#endif
 #ifdef HAVE_LINK_TRACE
 			sceClibPrintf("VGL_LINK fragment_cache_open_end program=%u fd=%d\n", (unsigned)progr, (int)f);
 			if (f >= 0) {
@@ -3052,6 +3085,10 @@ void glLinkProgram(GLuint progr) {
 			if (f >= 0)
 #endif
 				load_shader_cache(f, p->fshader, GL_TRUE);
+#ifdef HAVE_POW1_VARIANT
+			if (p->fshader->prog && p->fshader->variant_state == 0)
+				pow1_variant_load(p->fshader, pow1_fname);
+#endif
 #ifdef HAVE_LINK_TRACE
 				sceClibPrintf("VGL_LINK fragment_cache_load_end program=%u shader=%08X\n",
 					(unsigned)progr, (unsigned)(uintptr_t)p->fshader->prog);
@@ -3096,7 +3133,17 @@ void glLinkProgram(GLuint progr) {
 					sceClibPrintf("VGL_LINK fragment_compile_begin program=%u size=%u\n",
 						(unsigned)progr, (unsigned)p->fshader->size);
 #endif
+#ifdef HAVE_POW1_VARIANT
+					char *pow1_text = pow1_variant_text(p->fshader);
+#endif
 					vgl_compile_shader(p->fshader, GL_TRUE);
+#ifdef HAVE_POW1_VARIANT
+#ifdef HAVE_SHADER_CACHE
+					pow1_variant_compile(p->fshader, pow1_text, pow1_fname[0] ? pow1_fname : NULL);
+#else
+					pow1_variant_compile(p->fshader, pow1_text, NULL);
+#endif
+#endif
 #ifdef HAVE_LINK_TRACE
 					sceClibPrintf("VGL_LINK fragment_compile_end program=%u shader=%08X size=%u\n",
 						(unsigned)progr, (unsigned)(uintptr_t)p->fshader->prog, (unsigned)p->fshader->size);
@@ -3144,11 +3191,6 @@ void glLinkProgram(GLuint progr) {
 	}
 #endif
 	p->status = PROG_LINKED;
-#ifdef HAVE_POW1_VARIANT
-	// Build the pow1 variant now, while its source copy is the only extra memory held
-	if (p->fshader && p->fshader->variant_state == 0)
-		pow1_variant_ready(p->fshader, p->vshader);
-#endif
 #ifdef HAVE_LINK_TRACE
 	sceClibPrintf("VGL_LINK metadata_begin program=%u vertex=%08X fragment=%08X\n",
 		(unsigned)progr, (unsigned)(uintptr_t)p->vshader->prog, (unsigned)(uintptr_t)p->fshader->prog);
