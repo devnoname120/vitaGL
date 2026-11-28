@@ -865,6 +865,12 @@ typedef struct {
 	char *source;
 	matrix_uniform *mat;
 	block_uniform *unif_blk;
+#ifdef HAVE_POW1_VARIANT
+	char *variant_source; // custom_shaders.c pow1 variant: source with pow(x, e) -> x
+	const SceGxmProgram *variant_prog;
+	SceGxmShaderPatcherId variant_id;
+	int8_t variant_state; // 0 pending, 1 ready, -1 none
+#endif
 #ifdef HAVE_SHARK_LOG
 	char *log;
 #endif

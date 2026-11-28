@@ -231,6 +231,15 @@ char vgl_file_cache_path[256];
 	}
 #endif
 	
+#ifdef HAVE_POW1_VARIANT
+#define set_frag_program_variant() \
+	{ \
+		SceGxmFragmentProgram *variant = pow1_variant_fprog(p, is_fbo_float); \
+		sceGxmSetFragmentProgram(gxm_context, variant ? variant : p->fprog); \
+	}
+#else
+#define set_frag_program_variant() sceGxmSetFragmentProgram(gxm_context, p->fprog);
+#endif
 #ifdef HAVE_ACCURATE_MSAA
 #define setup_frag_program() \
 	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float) || p->msaa_mode != VGL_ACTIVE_MSAA_MODE) { \
@@ -239,7 +248,7 @@ char vgl_file_cache_path[256];
 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE; \
 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
 	} \
-	sceGxmSetFragmentProgram(gxm_context, p->fprog);
+	set_frag_program_variant();
 #else
 #define setup_frag_program() \
 	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float)) { \
@@ -247,7 +256,7 @@ char vgl_file_cache_path[256];
 		p->blend_info.raw = blend_info.raw; \
 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
 	} \
-	sceGxmSetFragmentProgram(gxm_context, p->fprog);
+	set_frag_program_variant();
 #endif
 	
 #define align_attributes(attributes, streams) \
@@ -400,6 +409,12 @@ typedef struct {
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
 	uint32_t vertex_layout_version;
 #endif
+#ifdef HAVE_POW1_VARIANT
+	SceGxmFragmentProgram *vfprog; // pow1 variant, patched for vblend/v_is_fbo_float
+	uint32_t vblend_raw;
+	GLboolean v_is_fbo_float, v_built;
+	int16_t env_word; // EnvironmentParameters (F32 vec3) in unif_fbuffer, -1 none, -2 unknown
+#endif
 #ifdef HAVE_CLUSTER_CULL
 	int8_t io_cull; // index_opt.c: 0 unknown, 1 plain object-to-clip transform, -1 not
 	uint8_t io_pos_attr;
@@ -411,6 +426,9 @@ typedef struct {
 	shader *public_fshader;
 #endif
 } program;
+#ifdef HAVE_POW1_VARIANT
+static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_float);
+#endif
 
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
 enum {
@@ -2330,6 +2348,123 @@ void glGetShaderSource(GLuint handle, GLsizei bufSize, GLsizei *length, GLchar *
 		*length = size;
 }
 
+#ifdef HAVE_POW1_VARIANT
+/* BioShock's environment-mapped materials compute the Fresnel term per pixel as
+ * pow(PerPixelRimTerm, FresnelExponent) with FresnelExponent = EnvironmentParameters.z,
+ * which is exactly 1.0 for the materials of the Fontaine levels: pow(x, 1) is x, but
+ * the GPU evaluates it as exp2(log2(x)) per pixel (about 4 ms of Fontaine's frame).
+ * A fragment shader with that expression gets a second program compiled from the same
+ * source with the call replaced by its first argument. It is used only when its
+ * parameters (names, types, sizes, resource indices) match the original's exactly, so
+ * uniforms and textures carry over unchanged, and only for draws whose
+ * EnvironmentParameters.z is exactly 1.0. */
+static const char pow1_pattern[] = "pow( PerPixelRimTerm, FresnelExponent )";
+static const char pow1_replacement[] = "( PerPixelRimTerm )";
+uint32_t vgl_pow1_stats[4]; // variants built, rejected, draws with variant, draws without
+
+static void pow1_variant_source(shader *s) {
+	if (s->variant_source)
+		vgl_free(s->variant_source);
+	s->variant_source = NULL;
+	s->variant_prog = NULL;
+	s->variant_state = -1;
+	if (s->type != GL_FRAGMENT_SHADER || !strstr(s->source, pow1_pattern))
+		return;
+	s->variant_source = (char *)vglMalloc(s->size + 1);
+	if (!s->variant_source)
+		return;
+	vgl_fast_memcpy(s->variant_source, s->source, s->size + 1);
+	for (char *at = s->variant_source; (at = strstr(at, pow1_pattern)) != NULL; at += sizeof(pow1_pattern) - 1) {
+		vgl_fast_memcpy(at, pow1_replacement, sizeof(pow1_replacement) - 1);
+		memset(at + sizeof(pow1_replacement) - 1, ' ', sizeof(pow1_pattern) - sizeof(pow1_replacement));
+	}
+	s->variant_state = 0;
+}
+
+static int pow1_same_parameters(const SceGxmProgram *a, const SceGxmProgram *b) {
+	const uint32_t n = sceGxmProgramGetParameterCount(a);
+	if (n != sceGxmProgramGetParameterCount(b) || sceGxmProgramGetDefaultUniformBufferSize(a) != sceGxmProgramGetDefaultUniformBufferSize(b))
+		return 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const SceGxmProgramParameter *p = sceGxmProgramGetParameter(a, i), *q = sceGxmProgramGetParameter(b, i);
+		if (strcmp(sceGxmProgramParameterGetName(p), sceGxmProgramParameterGetName(q)) ||
+		    sceGxmProgramParameterGetCategory(p) != sceGxmProgramParameterGetCategory(q) ||
+		    sceGxmProgramParameterGetType(p) != sceGxmProgramParameterGetType(q) ||
+		    sceGxmProgramParameterGetComponentCount(p) != sceGxmProgramParameterGetComponentCount(q) ||
+		    sceGxmProgramParameterGetArraySize(p) != sceGxmProgramParameterGetArraySize(q) ||
+		    sceGxmProgramParameterGetResourceIndex(p) != sceGxmProgramParameterGetResourceIndex(q) ||
+		    sceGxmProgramParameterGetContainerIndex(p) != sceGxmProgramParameterGetContainerIndex(q))
+			return 0;
+	}
+	return 1;
+}
+
+/* Compiles the variant on first use; 1 when it can be used. */
+static int pow1_variant_ready(shader *s) {
+	if (s->variant_state)
+		return s->variant_state > 0;
+	s->variant_state = -1;
+	if (!s->variant_source || !s->prog)
+		return 0;
+	uint32_t size = 0;
+	const SceGxmProgram *compiled = shark_compile_shader_extended(s->variant_source, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
+	vgl_free(s->variant_source);
+	s->variant_source = NULL;
+	if (!compiled) {
+		shark_clear_output();
+		vgl_pow1_stats[1]++;
+		return 0;
+	}
+	SceGxmProgram *copy = (SceGxmProgram *)vglMalloc(size);
+	if (copy)
+		vgl_fast_memcpy(copy, compiled, size);
+	shark_clear_output();
+	if (!copy || !pow1_same_parameters(s->prog, copy) || sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, copy, &s->variant_id)) {
+		if (copy)
+			vgl_free(copy);
+		vgl_pow1_stats[1]++;
+		return 0;
+	}
+	s->variant_prog = copy;
+	s->variant_state = 1;
+	vgl_pow1_stats[0]++;
+	return 1;
+}
+
+/* Draw time: the variant's patched fragment program, or NULL for the original. */
+static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_float) {
+	if (!p->fshader || p->fshader->variant_state < 0 || !p->unif_fbuffer)
+		return NULL;
+	if (p->env_word == -2) {
+		const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(p->fshader->prog, "EnvironmentParameters");
+		p->env_word = -1;
+		if (q && sceGxmProgramParameterGetCategory(q) == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && sceGxmProgramParameterGetContainerIndex(q) == UBOS_NUM &&
+		    sceGxmProgramParameterGetType(q) == SCE_GXM_PARAMETER_TYPE_F32 && sceGxmProgramParameterGetComponentCount(q) >= 3 &&
+		    sceGxmProgramParameterGetArraySize(q) == 1)
+			p->env_word = (int16_t)sceGxmProgramParameterGetResourceIndex(q);
+	}
+	extern unsigned ml_experiment_knobs2 __attribute__((weak));
+	if (p->env_word < 0 || (&ml_experiment_knobs2 && (ml_experiment_knobs2 & 0x80000000u)))
+		return NULL;
+	uint32_t exponent;
+	vgl_fast_memcpy(&exponent, (const float *)p->unif_fbuffer + p->env_word + 2, 4);
+	if (exponent != 0x3f800000u) { // exactly 1.0
+		vgl_pow1_stats[3]++;
+		return NULL;
+	}
+	if (!pow1_variant_ready(p->fshader))
+		return NULL;
+	if (!p->v_built || p->vblend_raw != blend_info.raw || p->v_is_fbo_float != is_fbo_float) {
+		p->vblend_raw = blend_info.raw;
+		p->v_is_fbo_float = is_fbo_float;
+		rebuild_frag_shader(p->fshader->variant_id, &p->vfprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
+		p->v_built = GL_TRUE;
+	}
+	vgl_pow1_stats[2]++;
+	return p->vfprog;
+}
+#endif
+
 void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, const GLint *length) {
 	THREAD_SAFE()
 
@@ -2369,6 +2504,9 @@ void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, c
 #ifdef HAVE_BIOSHOCK_RENDERER
 	// The loader may replace a known source in place; the shader cache hashes the result
 	s->size = ml_aggregate_shader_source(s->source, s->size, s->type);
+#endif
+#ifdef HAVE_POW1_VARIANT
+	pow1_variant_source(s);
 #endif
 }
 
@@ -3203,6 +3341,10 @@ void glLinkProgram(GLuint progr) {
 		p->has_unaligned_attrs = GL_FALSE;
 #ifdef HAVE_CLUSTER_CULL
 		p->io_cull = 0;
+#endif
+#ifdef HAVE_POW1_VARIANT
+		p->env_word = -2;
+		p->v_built = GL_FALSE;
 #endif
 
 		for (i = 0; i < p->attr_num; i++) {
