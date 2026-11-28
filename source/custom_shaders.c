@@ -2399,7 +2399,7 @@ static int pow1_same_parameters(const SceGxmProgram *a, const SceGxmProgram *b) 
 	return 1;
 }
 
-/* Compiles the variant on first use; 1 when it can be used. The variant source is the
+/* Compiles the variant (at link, else on first use); 1 when it can be used. The variant source is the
  * GLSL the game passed, so it goes through the translator as the original did at link:
  * second shader of the pair, with the vertex shader's varying bindings (vs->semantics),
  * the translator's global state saved and restored around it. */
@@ -3144,6 +3144,11 @@ void glLinkProgram(GLuint progr) {
 	}
 #endif
 	p->status = PROG_LINKED;
+#ifdef HAVE_POW1_VARIANT
+	// Build the pow1 variant now, while its source copy is the only extra memory held
+	if (p->fshader && p->fshader->variant_state == 0)
+		pow1_variant_ready(p->fshader, p->vshader);
+#endif
 #ifdef HAVE_LINK_TRACE
 	sceClibPrintf("VGL_LINK metadata_begin program=%u vertex=%08X fragment=%08X\n",
 		(unsigned)progr, (unsigned)(uintptr_t)p->vshader->prog, (unsigned)(uintptr_t)p->fshader->prog);
