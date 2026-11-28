@@ -2360,6 +2360,9 @@ void glGetShaderSource(GLuint handle, GLsizei bufSize, GLsizei *length, GLchar *
  * EnvironmentParameters.z is exactly 1.0. */
 static const char pow1_pattern[] = "pow( PerPixelRimTerm, FresnelExponent )";
 static const char pow1_replacement[] = "( PerPixelRimTerm )";
+// The same expression after the translator's preprocessor (it drops the whitespace)
+static const char pow1_pattern_pp[] = "pow(PerPixelRimTerm,FresnelExponent)";
+static const char pow1_replacement_pp[] = "(PerPixelRimTerm)";
 uint32_t vgl_pow1_stats[4]; // variants built, rejected, draws with variant, draws without
 
 /* glShaderSource: mark fragment shaders that have the expression (state 0: no variant yet). */
@@ -2392,17 +2395,27 @@ static int pow1_same_parameters(const SceGxmProgram *a, const SceGxmProgram *b) 
 /* The variant is built where vitaGL builds the original: at link, from the translated
  * source (same translator state as the original), and cached next to it as raw GXP
  * (<hash>.p1). A cached original without a cached variant is compiled again instead. */
-static char *pow1_variant_text(const shader *s) {
-	if (s->variant_state != 0 || !s->source || !strstr(s->source, pow1_pattern))
+static char *pow1_variant_text(shader *s) {
+	if (s->variant_state != 0 || !s->source)
 		return NULL;
-	const size_t len = strlen(s->source);
+	const char *pattern = pow1_pattern_pp, *replacement = pow1_replacement_pp;
+	if (!strstr(s->source, pattern)) {
+		pattern = pow1_pattern;
+		replacement = pow1_replacement;
+		if (!strstr(s->source, pattern)) {
+			s->variant_state = -1;
+			vgl_pow1_stats[1]++;
+			return NULL;
+		}
+	}
+	const size_t len = strlen(s->source), plen = strlen(pattern), rlen = strlen(replacement);
 	char *text = (char *)vglMalloc(len + 1);
 	if (!text)
 		return NULL;
 	vgl_fast_memcpy(text, s->source, len + 1);
-	for (char *at = text; (at = strstr(at, pow1_pattern)) != NULL; at += sizeof(pow1_pattern) - 1) {
-		vgl_fast_memcpy(at, pow1_replacement, sizeof(pow1_replacement) - 1);
-		memset(at + sizeof(pow1_replacement) - 1, ' ', sizeof(pow1_pattern) - sizeof(pow1_replacement));
+	for (char *at = text; (at = strstr(at, pattern)) != NULL; at += plen) {
+		vgl_fast_memcpy(at, replacement, rlen);
+		memset(at + rlen, ' ', plen - rlen);
 	}
 	return text;
 }
@@ -2420,11 +2433,23 @@ static int pow1_variant_register(shader *s, SceGxmProgram *prog) {
 	return 1;
 }
 
+static void pow1_variant_write(const char *cache_fname, const void *prog, uint32_t size) {
+	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+	if (f >= 0) {
+		if (size)
+			sceIoWrite(f, prog, size);
+		sceIoClose(f);
+	}
+}
+
 /* After the original compiled from the translated source: compile text (taken before
  * that compile freed the source), register it, cache it at cache_fname (may be NULL). */
 static void pow1_variant_compile(shader *s, char *text, const char *cache_fname) {
-	if (!text)
+	if (!text) {
+		if (s->variant_state < 0 && cache_fname) // no expression after translation: no variant
+			pow1_variant_write(cache_fname, NULL, 0);
 		return;
+	}
 	s->variant_state = -1;
 	uint32_t size = 0;
 	const SceGxmProgram *compiled = s->prog ? shark_compile_shader_extended(text, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint) : NULL;
@@ -2437,14 +2462,8 @@ static void pow1_variant_compile(shader *s, char *text, const char *cache_fname)
 	if (!copy)
 		vgl_pow1_stats[1]++;
 	// The cached variant, or an empty file when there is none (no recompiling at every load)
-	if (cache_fname) {
-		SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
-		if (f >= 0) {
-			if (ok)
-				sceIoWrite(f, copy, size);
-			sceIoClose(f);
-		}
-	}
+	if (cache_fname)
+		pow1_variant_write(cache_fname, copy, ok ? size : 0);
 }
 
 /* Cache hit of the original: load the cached variant; 0 when there is none. */
@@ -2462,7 +2481,11 @@ static int pow1_variant_load(shader *s, const char *cache_fname) {
 		}
 	}
 	sceIoClose(f);
-	return prog ? pow1_variant_register(s, prog) : 0;
+	if (!prog) { // an empty file: this shader has no variant
+		s->variant_state = -1;
+		return 0;
+	}
+	return pow1_variant_register(s, prog);
 }
 
 static int pow1_variant_ready(shader *s) { return s->variant_state > 0; }
