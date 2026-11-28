@@ -2457,7 +2457,7 @@ static void pow1_variant_compile(shader *s, char *text, const char *cache_fname)
 		return;
 	}
 	s->variant_state = -1;
-	uint32_t size = 0;
+	uint32_t size = strlen(text); // vitaShaRK takes the source length in *size, returns the program size there
 	const SceGxmProgram *compiled = s->prog ? shark_compile_shader_extended(text, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint) : NULL;
 	vgl_free(text);
 	SceGxmProgram *copy = compiled ? (SceGxmProgram *)vglMalloc(size) : NULL;
