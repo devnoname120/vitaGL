@@ -2354,16 +2354,19 @@ void glGetShaderSource(GLuint handle, GLsizei bufSize, GLsizei *length, GLchar *
  * which is exactly 1.0 for the materials of the Fontaine levels: pow(x, 1) is x, but
  * the GPU evaluates it as exp2(log2(x)) per pixel (about 4 ms of Fontaine's frame).
  * A fragment shader with that expression gets a second program compiled from the same
- * source with the call replaced by its first argument. It is used only when its
+ * source with the call replaced by min(x, e), which is x there. It is used only when its
  * parameters (names, types, sizes, resource indices) match the original's exactly, so
  * uniforms and textures carry over unchanged, and only for draws whose
  * EnvironmentParameters.z is exactly 1.0. */
 static const char pow1_pattern[] = "pow( PerPixelRimTerm, FresnelExponent )";
-static const char pow1_replacement[] = "( PerPixelRimTerm )";
+// min(x, e) == x for e == 1.0 and x <= 1.0 (x = max(0.01, 1 - |N.E|)); keeping e referenced
+// keeps the variant's parameters and uniform layout identical to the original's
+static const char pow1_replacement[] = "min( PerPixelRimTerm, FresnelExponent )";
 // The same expression after the translator's preprocessor (it drops the whitespace)
 static const char pow1_pattern_pp[] = "pow(PerPixelRimTerm,FresnelExponent)";
-static const char pow1_replacement_pp[] = "(PerPixelRimTerm)";
+static const char pow1_replacement_pp[] = "min(PerPixelRimTerm,FresnelExponent)";
 uint32_t vgl_pow1_stats[4]; // variants built, rejected, draws with variant, draws without
+uint32_t vgl_pow1_reject[4]; // no expression after translation, compile failed, parameters differ, register failed
 
 /* glShaderSource: mark fragment shaders that have the expression (state 0: no variant yet). */
 static void pow1_variant_source(shader *s) {
@@ -2404,6 +2407,7 @@ static char *pow1_variant_text(shader *s) {
 		replacement = pow1_replacement;
 		if (!strstr(s->source, pattern)) {
 			s->variant_state = -1;
+			vgl_pow1_reject[0]++;
 			vgl_pow1_stats[1]++;
 			return NULL;
 		}
@@ -2421,7 +2425,9 @@ static char *pow1_variant_text(shader *s) {
 }
 
 static int pow1_variant_register(shader *s, SceGxmProgram *prog) {
-	if (!s->prog || !pow1_same_parameters(s->prog, prog) || sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, prog, &s->variant_id)) {
+	const int same = s->prog && pow1_same_parameters(s->prog, prog);
+	if (!same || sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, prog, &s->variant_id)) {
+		vgl_pow1_reject[same ? 3 : 2]++;
 		vgl_free(prog);
 		s->variant_state = -1;
 		vgl_pow1_stats[1]++;
@@ -2459,8 +2465,10 @@ static void pow1_variant_compile(shader *s, char *text, const char *cache_fname)
 		vgl_fast_memcpy(copy, compiled, size);
 	shark_clear_output();
 	const int ok = copy && pow1_variant_register(s, copy);
-	if (!copy)
+	if (!copy) {
 		vgl_pow1_stats[1]++;
+		vgl_pow1_reject[1]++;
+	}
 	// The cached variant, or an empty file when there is none (no recompiling at every load)
 	if (cache_fname)
 		pow1_variant_write(cache_fname, copy, ok ? size : 0);
@@ -2469,8 +2477,10 @@ static void pow1_variant_compile(shader *s, char *text, const char *cache_fname)
 /* Cache hit of the original: load the cached variant; 0 when there is none. */
 static int pow1_variant_load(shader *s, const char *cache_fname) {
 	SceUID f = sceIoOpen(cache_fname, SCE_O_RDONLY, 0777);
-	if (f < 0)
+	if (f < 0) { // cached before variants existed: none (clear the cache to build them)
+		s->variant_state = -1;
 		return 0;
+	}
 	SceOff size = sceIoLseek(f, 0, SCE_SEEK_END);
 	SceGxmProgram *prog = NULL;
 	if (size > 0 && size < 0x100000 && sceIoLseek(f, 0, SCE_SEEK_SET) == 0) {
@@ -2495,7 +2505,8 @@ static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_fl
 #ifdef INDEX_OPT_DUMP_ON
 	static uint32_t calls;
 	if (!(++calls & 0x3fffu))
-		sceClibPrintf("[pow1] built %u rejected %u used %u not-1 %u\n", vgl_pow1_stats[0], vgl_pow1_stats[1], vgl_pow1_stats[2], vgl_pow1_stats[3]);
+		sceClibPrintf("[pow1] built %u rejected %u (text %u compile %u params %u register %u) used %u not-1 %u\n", vgl_pow1_stats[0], vgl_pow1_stats[1],
+			vgl_pow1_reject[0], vgl_pow1_reject[1], vgl_pow1_reject[2], vgl_pow1_reject[3], vgl_pow1_stats[2], vgl_pow1_stats[3]);
 #endif
 	if (!p->fshader || p->fshader->variant_state < 0 || !p->unif_fbuffer)
 		return NULL;
@@ -3089,17 +3100,6 @@ void glLinkProgram(GLuint progr) {
 			sceClibPrintf("VGL_LINK fragment_cache_open_begin program=%u\n", (unsigned)progr);
 #endif
 			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
-#ifdef HAVE_POW1_VARIANT
-			// A cached original without its cached variant compiles again below (variant built then)
-			if (f >= 0 && p->fshader->variant_state == 0) {
-				SceUID v = sceIoOpen(pow1_fname, SCE_O_RDONLY, 0777);
-				if (v < 0) {
-					sceIoClose(f);
-					f = -1;
-				} else
-					sceIoClose(v);
-			}
-#endif
 #ifdef HAVE_LINK_TRACE
 			sceClibPrintf("VGL_LINK fragment_cache_open_end program=%u fd=%d\n", (unsigned)progr, (int)f);
 			if (f >= 0) {
