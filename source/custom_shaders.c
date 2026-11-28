@@ -2368,7 +2368,7 @@ static void pow1_variant_source(shader *s) {
 	s->variant_source = NULL;
 	s->variant_prog = NULL;
 	s->variant_state = -1;
-	if (s->type != GL_FRAGMENT_SHADER || !strstr(s->source, pow1_pattern))
+	if (s->type != GL_FRAGMENT_SHADER || !s->is_glsl || !strstr(s->source, pow1_pattern))
 		return;
 	s->variant_source = (char *)vglMalloc(s->size + 1);
 	if (!s->variant_source)
@@ -2399,17 +2399,43 @@ static int pow1_same_parameters(const SceGxmProgram *a, const SceGxmProgram *b) 
 	return 1;
 }
 
-/* Compiles the variant on first use; 1 when it can be used. */
-static int pow1_variant_ready(shader *s) {
+/* Compiles the variant on first use; 1 when it can be used. The variant source is the
+ * GLSL the game passed, so it goes through the translator as the original did at link:
+ * second shader of the pair, with the vertex shader's varying bindings (vs->semantics),
+ * the translator's global state saved and restored around it. */
+extern binds_map glsl_bindings_map;
+static int pow1_variant_ready(shader *s, shader *vs) {
 	if (s->variant_state)
 		return s->variant_state > 0;
 	s->variant_state = -1;
-	if (!s->variant_source || !s->prog)
+	if (!s->variant_source || !s->prog || !vs)
 		return 0;
-	uint32_t size = 0;
-	const SceGxmProgram *compiled = shark_compile_shader_extended(s->variant_source, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
-	vgl_free(s->variant_source);
+	char *source = s->variant_source;
 	s->variant_source = NULL;
+	{
+		shader t = *s;
+		t.source = source;
+		t.size = strlen(source);
+		t.prog = NULL;
+		t.is_glsl = GL_TRUE;
+		const binds_map map_before = glsl_bindings_map;
+		const GLboolean first_before = glsl_is_first_shader;
+		const int ref_before = glsl_current_ref_idx;
+		vgl_fast_memcpy(&glsl_bindings_map, &vs->semantics, sizeof(binds_map));
+		glsl_is_first_shader = GL_FALSE;
+		const GLboolean translated = glsl_translator_process(&t);
+		glsl_bindings_map = map_before;
+		glsl_is_first_shader = first_before;
+		glsl_current_ref_idx = ref_before;
+		if (!translated) {
+			vgl_pow1_stats[1]++;
+			return 0;
+		}
+		source = t.source;
+	}
+	uint32_t size = 0;
+	const SceGxmProgram *compiled = shark_compile_shader_extended(source, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
+	vgl_free(source);
 	if (!compiled) {
 		shark_clear_output();
 		vgl_pow1_stats[1]++;
@@ -2452,7 +2478,7 @@ static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_fl
 		vgl_pow1_stats[3]++;
 		return NULL;
 	}
-	if (!pow1_variant_ready(p->fshader))
+	if (!pow1_variant_ready(p->fshader, p->vshader))
 		return NULL;
 	if (!p->v_built || p->vblend_raw != blend_info.raw || p->v_is_fbo_float != is_fbo_float) {
 		p->vblend_raw = blend_info.raw;
