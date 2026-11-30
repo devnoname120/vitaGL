@@ -92,26 +92,49 @@ void dxt_compress(uint8_t *dst, uint8_t *src, int w, int h, int isdxt5) {
 	}
 }
 
-static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
+// Allocations the pools could not serve and the newlib heap did (totals since start, never decreased)
+uint32_t vgl_extra_mem_allocs = 0;
+uint32_t vgl_extra_mem_bytes = 0;
+
+// The pools only, without the newlib heap
+static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_pools(size_t alignment, size_t size) {
 	void *res;
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
-	if (use_extra_mem) {
+	return res;
+}
+
+static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_pools(size_t alignment, size_t size) {
+	void *res;
+	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+	return res;
+}
+
+static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
+	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
+	if (!res && use_extra_mem) {
 		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+		if (res) {
+			vgl_extra_mem_allocs++;
+			vgl_extra_mem_bytes += size;
+		}
 	}
 	return res;
 }
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_inner(size_t alignment, size_t size) {
-	void *res;
-	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
-	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
-	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
-	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
-	if (use_extra_mem) {
+	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
+	if (!res && use_extra_mem) {
 		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+		if (res) {
+			vgl_extra_mem_allocs++;
+			vgl_extra_mem_bytes += size;
+		}
 	}
 	return res;
 }
@@ -234,8 +257,68 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
 	return res;
 }
 
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+// Memory freed by the application returns to the pools only FRAME_PURGE_FREQ
+// swaps later. A level load deletes the old level's objects and uploads the
+// new ones without presenting a frame, so the pools fill up while most of them
+// is waiting to be purged, and allocations go to the newlib heap until it is
+// full too (the forced collection below only ran once the heap had failed).
+// With this flag, full pools and something waiting mean: finish the GPU, run
+// the collector cycle by cycle and try the pools again, before the newlib heap.
+static inline __attribute__((always_inline)) GLboolean gc_has_pending(void) {
+	for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+		if (frame_purge_list[i][0])
+			return GL_TRUE;
+	}
+	return GL_FALSE;
+}
+
+static void gc_run_cycle(void) {
+#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+	garbage_collector(0, NULL);
+#else
+	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+	sceKernelSignalSema(gc_mutex[0], 1);
+	// Every cycle queued so far has run once all the slots are back
+	sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_FREQ, NULL);
+	sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_FREQ);
+#endif
+}
+
+uint32_t vgl_gc_before_extra_mem_runs = 0; // Times the pools were full with frees pending
+uint32_t vgl_gc_before_extra_mem_hits = 0; // Times a collection made room in the pools
+
+static void *gpu_alloc_mapped_aligned_after_gc(size_t alignment, size_t size, GLboolean for_gpu) {
+	if (!gc_has_pending())
+		return NULL;
+	vgl_gc_before_extra_mem_runs++;
+	sceGxmFinish(gxm_context);
+	for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+		gc_run_cycle();
+		void *res = for_gpu ? gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size) : gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
+		if (res) {
+			vgl_gc_before_extra_mem_hits++;
+			return res;
+		}
+	}
+	return NULL;
+}
+#endif
+
 void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
+	if (res) {
+		return res;
+	}
+	res = gpu_alloc_mapped_aligned_after_gc(alignment, size, GL_FALSE);
+	if (res) {
+		return res;
+	}
+	res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
+#else
 	void *res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
+#endif
 	if (res) {
 		return res;
 	}
@@ -265,7 +348,19 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 }
 
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
+	if (res) {
+		return res;
+	}
+	res = gpu_alloc_mapped_aligned_after_gc(alignment, size, GL_TRUE);
+	if (res) {
+		return res;
+	}
+	res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
+#else
 	void *res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
+#endif
 	if (res) {
 		return res;
 	}
