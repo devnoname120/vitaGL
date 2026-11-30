@@ -141,8 +141,8 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 
 #ifdef HAVE_TEX_CACHE
 // Totals since start
-uint32_t vgl_tex_cache_short_census[11], vgl_tex_cache_shortfalls = 0, vgl_tex_cache_windows = 0;
-void vgl_tex_cache_census(uint32_t out[9]);
+uint32_t vgl_tex_cache_short_census[12], vgl_tex_cache_shortfalls = 0, vgl_tex_cache_windows = 0;
+void vgl_tex_cache_census(uint32_t out[12]);
 static GLboolean tex_cache_eligible(texture *tex, int pass);
 uint32_t vgl_tex_cache_evictions = 0, vgl_tex_cache_evicted_kib = 0, vgl_tex_cache_writes = 0;
 uint32_t vgl_tex_cache_restores = 0, vgl_tex_cache_restored_kib = 0, vgl_tex_cache_failures = 0;
@@ -300,11 +300,18 @@ static uint64_t tex_cache_store(const void *data, uint32_t size) {
 // fifth of that, and last for more frames than the purge delay (nothing queued reads it):
 // an application that draws with every texture once after a load would otherwise need
 // them all in memory for vgl_tex_cache_freq frames
-#define TEX_CACHE_PASSES 4
+// Pass 4 only while the GPU is known idle (vgl_tex_cache_idle_begin): every draw submitted
+// so far has completed, so any texture may go whenever it was drawn last.
+// write_cb is only the upload's format conversion: it says nothing about the memory
+#define TEX_CACHE_PASSES 5
+static GLboolean tex_cache_idle = GL_FALSE;
 static GLboolean tex_cache_eligible(texture *tex, int pass) {
-	if (!tex->data || tex->status != TEX_VALID || tex->ref_counter || tex->palette_data || tex->write_cb || tex->faces_counter || tex->dirty)
+	if (!tex->data || tex->status != TEX_VALID || tex->ref_counter || tex->palette_data || tex->faces_counter || tex->dirty)
 		return GL_FALSE;
-	if (pass == 0) {
+	if (pass == 4) {
+		if (!tex_cache_idle || tex->last_frame >= OBJ_CACHED)
+			return GL_FALSE;
+	} else if (pass == 0) {
 		if (tex->last_frame != OBJ_NOT_USED || tex_cache_upload_seq - tex->upload_seq < TEX_CACHE_RECENT_UPLOADS)
 			return GL_FALSE;
 	} else {
@@ -368,6 +375,18 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 		vgl_tex_cache_shortfalls++;
 	}
 	return freed;
+}
+
+// For a caller outside any GL call (holding whatever lock serializes the application's GL
+// calls): ends the current scene and waits for the GPU, as glFinish, so that every texture
+// may be evicted until vgl_tex_cache_idle_end
+void vgl_finish_for_tex_cache(void);
+void vgl_tex_cache_idle_begin(void) {
+	vgl_finish_for_tex_cache();
+	tex_cache_idle = GL_TRUE;
+}
+void vgl_tex_cache_idle_end(void) {
+	tex_cache_idle = GL_FALSE;
 }
 
 // Room for one contiguous allocation of the application in a pool (vgl_mem_walk): the window
@@ -452,7 +471,7 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 	for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
 		if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_malloc_usable_size(tex->data) < TEX_CACHE_MIN_SIZE)
 			continue;
-		if (!tex_cache_eligible(tex, 0) && !tex_cache_eligible(tex, 3))
+		if (!tex_cache_eligible(tex, 0) && !tex_cache_eligible(tex, 3) && !tex_cache_eligible(tex, 4))
 			continue;
 		tex_cache_addrs[tex_cache_addr_count].base = (uintptr_t)tex->data - 4; // custom heap block header
 		tex_cache_addrs[tex_cache_addr_count++].tex = tex;
@@ -491,8 +510,9 @@ void vgl_tex_cache_service(void) {
 // in the cache list, [2] of that evictable now, [3] drawn in the last FRAME_PURGE_FREQ + 1 frames,
 // [4] smaller than TEX_CACHE_MIN_SIZE, [5] not in the list (render targets, palettes, callbacks),
 // [6] in the list but not evictable for another reason; [7] resident textures, [8] in the file
-void vgl_tex_cache_census(uint32_t out[9]) {
-	for (int i = 0; i < 9; i++)
+// [11] of the resident KiB in uncompressed formats
+void vgl_tex_cache_census(uint32_t out[12]) {
+	for (int i = 0; i < 12; i++)
 		out[i] = 0;
 	for (int i = 0; i < TEXTURES_NUM; i++) {
 		texture *tex = &texture_slots[i];
@@ -505,6 +525,9 @@ void vgl_tex_cache_census(uint32_t out[9]) {
 		uint32_t kib = vgl_malloc_usable_size(tex->data) >> 10;
 		out[0] += kib;
 		out[7]++;
+		SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+		if (!(fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_UBC3))
+			out[11] += kib;
 		if (tex != vgl_uncached_tex_head && !tex->prev) {
 			out[5] += kib;
 			continue;
@@ -512,7 +535,7 @@ void vgl_tex_cache_census(uint32_t out[9]) {
 		out[1] += kib;
 		if (kib < (TEX_CACHE_MIN_SIZE >> 10))
 			out[4] += kib;
-		else if (tex_cache_eligible(tex, 0) || tex_cache_eligible(tex, 3))
+		else if (tex_cache_eligible(tex, 0) || tex_cache_eligible(tex, 3) || tex_cache_eligible(tex, 4))
 			out[2] += kib;
 		else if (tex->last_frame != OBJ_NOT_USED && vgl_framecount - tex->last_frame <= FRAME_PURGE_FREQ + 1)
 			out[3] += kib;

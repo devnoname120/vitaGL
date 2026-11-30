@@ -239,9 +239,11 @@ void vgl_tex_cache_link(struct texture *tex);
 void vgl_tex_cache_unlink(struct texture *tex);
 GLboolean vgl_tex_cache_restore(struct texture *tex);
 uint32_t vgl_tex_cache_evict(uint32_t bytes);
-void vgl_tex_cache_census(uint32_t out[9]);
+void vgl_tex_cache_census(uint32_t out[12]);
 uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run);
 void vgl_tex_cache_service(void);
+void vgl_tex_cache_idle_begin(void);
+void vgl_tex_cache_idle_end(void);
 // The content is about to change: the stored copy no longer matches
 #define tex_cache_modified(tex) (tex)->stored = GL_FALSE;
 #define mark_as_cacheable(tex) vgl_tex_cache_link(tex);

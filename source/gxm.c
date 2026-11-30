@@ -1033,6 +1033,17 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 #endif
 }
 
+#ifdef HAVE_TEX_CACHE
+void vgl_finish_for_tex_cache(void) {
+	if (scene_not_flushed) {
+		dirty_framebuffer = GL_TRUE;
+		scene_reset();
+		sceGxmFinish(gxm_context);
+		scene_not_flushed = GL_FALSE;
+	}
+}
+#endif
+
 void glFinish(void) {
 	THREAD_SAFE()
 
