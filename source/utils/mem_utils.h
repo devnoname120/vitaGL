@@ -112,6 +112,9 @@ size_t vgl_mem_get_total_space(vglMemType type);
 vglMemType vgl_mem_get_type_by_addr(void *addr);
 #ifndef PHYCONT_ON_DEMAND
 void vgl_mem_provide_phycont(size_t size);
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+GLboolean vgl_mem_grow(size_t size);
+#endif
 #endif
 
 size_t vgl_malloc_usable_size(void *ptr);

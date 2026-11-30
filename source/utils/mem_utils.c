@@ -219,6 +219,39 @@ static tm_block_t *heap_blk_new(void) {
 }
 
 // Release a memblock header
+#ifdef HAVE_GROW_POOL
+// HAVE_GROW_POOL: the VGL_MEM_BUDGET pool is not one block made at init but
+// grows by OS memory blocks ("extents") when every pool is full, so memory the
+// application left free in the system is reachable before the newlib heap.
+// Blocks never merge across two extents: each has its own bounds.
+#define VGL_GROW_MAX_EXTENTS 64
+#define VGL_GROW_STEP (2 * 1024 * 1024)
+static uintptr_t grow_base[VGL_GROW_MAX_EXTENTS], grow_end[VGL_GROW_MAX_EXTENTS];
+static int grow_count = 0;
+#ifndef HAVE_SINGLE_THREADED_GC
+static SceKernelLwMutexWork grow_mutex;
+#endif
+uint32_t vgl_grow_user_floor = 4 * 1024 * 1024; // User memory left to the system
+uint32_t vgl_grow_cdram_floor = 0; // CDRAM left to the system
+#endif
+
+// Bounds of the memory a block of this type at this address may merge within
+static inline __attribute__((always_inline)) void heap_bounds(vglMemType type, uintptr_t addr, uintptr_t *lo, uintptr_t *hi) {
+#ifdef HAVE_GROW_POOL
+	if (type == VGL_MEM_BUDGET) {
+		for (int i = 0; i < grow_count; i++) {
+			if (addr >= grow_base[i] && addr < grow_end[i]) {
+				*lo = grow_base[i];
+				*hi = grow_end[i];
+				return;
+			}
+		}
+	}
+#endif
+	*lo = (uintptr_t)mempool_addr[type];
+	*hi = (uintptr_t)mempool_end[type];
+}
+
 static inline __attribute__((always_inline)) void heap_blk_release(tm_block_t *block) {
 	tm_lock_mutex(&header_mutex)
 	block->next = tm_free_headers;
@@ -234,8 +267,11 @@ static void heap_blk_insert_free(tm_block_t *block) {
 	*(tm_block_t **)block->base = block;
 	*(tm_block_t **)(block->base + block->size - 4) = block;
 	
+	uintptr_t bounds_lo, bounds_hi;
+	heap_bounds(block->type, block->base, &bounds_lo, &bounds_hi);
+
 	uintptr_t right_addr = block->base + block->size;
-	if (right_addr < (uintptr_t)mempool_end[block->type]) {
+	if (right_addr < bounds_hi) {
 		tm_block_t *right = *(tm_block_t **)right_addr;
 		if (right->used == GL_FALSE) {
 			if (right->prev)
@@ -252,7 +288,7 @@ static void heap_blk_insert_free(tm_block_t *block) {
 	}
 
 	uintptr_t left_footer_addr = block->base - 4;
-	if (left_footer_addr >= (uintptr_t)mempool_addr[block->type]) {
+	if (left_footer_addr >= bounds_lo) {
 		tm_block_t *left = *(tm_block_t **)left_footer_addr;
 		if (left->used == GL_FALSE) {
 			if (left->prev)
@@ -427,8 +463,10 @@ static void *heap_alloc(int32_t type, uint32_t size, uint32_t alignment) {
 
 // Attempt to extend an allocated block with nearby unused blocks
 static GLboolean heap_blk_try_extend(vglMemType type, tm_block_t *block, uint32_t new_size) {
+	uintptr_t bounds_lo, bounds_hi;
+	heap_bounds(type, block->base, &bounds_lo, &bounds_hi);
 	uintptr_t target_base = block->base + block->size;
-	if (target_base >= (uintptr_t)mempool_end[type])
+	if (target_base >= bounds_hi)
 		return GL_FALSE;
 
 	tm_block_t *curblk = *(tm_block_t **)target_base;
@@ -539,6 +577,11 @@ void vgl_mem_init(size_t size_ram, size_t size_cdram, size_t size_phycont, size_
 	// Initialize heap
 #ifndef HAVE_SINGLE_THREADED_GC
 	sceKernelCreateLwMutex(&header_mutex, "header mutex alloc", 0, 0, NULL);
+#ifdef HAVE_GROW_POOL
+	sceKernelCreateLwMutex(&grow_mutex, "grow pool mutex", 0, 0, NULL);
+	if (!mempool_size[VGL_MEM_BUDGET])
+		sceKernelCreateLwMutex(&tm_mutexes[VGL_MEM_BUDGET], "cdlg heap mutex", 0, 0, NULL);
+#endif
 #endif
 	heap_init();
 #endif
@@ -682,6 +725,49 @@ void vgl_mem_provide_phycont(size_t size_phycont) {
 }
 #endif
 
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+uint32_t vgl_grow_pool_bytes = 0; // OS memory added to the VGL_MEM_BUDGET pool so far
+
+// Adds one OS memory block that can hold `size` bytes to the VGL_MEM_BUDGET pool:
+// user memory while more than vgl_grow_user_floor stays free, else CDRAM
+GLboolean vgl_mem_grow(size_t size) {
+	GLboolean res = GL_FALSE;
+	tm_lock_mutex(&grow_mutex)
+	if (grow_count < VGL_GROW_MAX_EXTENTS && size < 0x10000000) {
+		uint32_t block_size = VGL_ALIGN(size + 64 * 1024, 1024 * 1024);
+		if (block_size < VGL_GROW_STEP)
+			block_size = VGL_GROW_STEP;
+		SceKernelFreeMemorySizeInfo info;
+		info.size = sizeof(SceKernelFreeMemorySizeInfo);
+		SceUID blk = -1;
+		if (sceKernelGetFreeMemorySize(&info) >= 0) {
+			if (info.size_user > 0 && (uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
+				blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
+			if (blk < 0 && info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor)
+				blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
+		}
+		void *base = NULL;
+		if (blk >= 0 && (sceKernelGetMemBlockBase(blk, &base) < 0 || !base || sceGxmMapMemory(base, block_size, SCE_GXM_MEMORY_ATTRIB_RW) < 0)) {
+			sceKernelFreeMemBlock(blk);
+			base = NULL;
+		}
+		if (base) {
+			tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
+			grow_base[grow_count] = (uintptr_t)base;
+			grow_end[grow_count] = (uintptr_t)base + block_size;
+			grow_count++;
+			heap_extend(VGL_MEM_BUDGET, base, block_size);
+			tm_unlock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
+			mempool_size[VGL_MEM_BUDGET] += block_size;
+			vgl_grow_pool_bytes += block_size;
+			res = GL_TRUE;
+		}
+	}
+	tm_unlock_mutex(&grow_mutex)
+	return res;
+}
+#endif
+
 vglMemType vgl_mem_get_type_by_addr(void *addr) {
 	if (addr >= mempool_addr[VGL_MEM_VRAM] && addr < mempool_end[VGL_MEM_VRAM])
 		return VGL_MEM_VRAM;
@@ -693,7 +779,13 @@ vglMemType vgl_mem_get_type_by_addr(void *addr) {
 #endif
 	else if (addr >= mempool_addr[VGL_MEM_BUDGET] && addr < mempool_end[VGL_MEM_BUDGET])
 		return VGL_MEM_BUDGET;
-	else if (addr >= mempool_addr[VGL_MEM_EXTERNAL] && addr < mempool_end[VGL_MEM_EXTERNAL])
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	for (int i = 0; i < grow_count; i++) {
+		if ((uintptr_t)addr >= grow_base[i] && (uintptr_t)addr < grow_end[i])
+			return VGL_MEM_BUDGET;
+	}
+#endif
+	if (addr >= mempool_addr[VGL_MEM_EXTERNAL] && addr < mempool_end[VGL_MEM_EXTERNAL])
 		return VGL_MEM_EXTERNAL;
 #ifdef PHYCONT_ON_DEMAND
 	return VGL_MEM_PHYCONT;

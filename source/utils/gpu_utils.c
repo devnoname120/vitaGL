@@ -315,6 +315,15 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 	if (res) {
 		return res;
 	}
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	// Still full: more memory from the system, before the newlib heap
+	if (vgl_mem_grow(size + alignment)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res) {
+			return res;
+		}
+	}
+#endif
 	res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
 #else
 	void *res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
@@ -357,6 +366,15 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	if (res) {
 		return res;
 	}
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	// Still full: more memory from the system, before the newlib heap
+	if (vgl_mem_grow(size + alignment)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res) {
+			return res;
+		}
+	}
+#endif
 	res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
 #else
 	void *res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
