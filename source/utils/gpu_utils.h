@@ -156,28 +156,12 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture 
 	if (tex->data != NULL) {
 #ifdef HAVE_TEX_CACHE
 		if (tex->last_frame == OBJ_CACHED) {
-			char fname[256], hash[24]; \
-			sprintf(hash, "%llX", tex->hash); \
-			sprintf(fname, "%s/%c%c/%s.raw", vgl_file_cache_path, hash[0], hash[1], hash); \
-			sceIoRemove(fname);
+			// Nothing in memory; the stored copy stays for a texture with the same content
 			tex->data = NULL;
+			tex->last_frame = OBJ_NOT_USED;
 			return;
-		} else {
-			if (tex == vgl_uncached_tex_head) {
-				vgl_uncached_tex_head = tex->next;
-			}
-			if (tex == vgl_uncached_tex_tail) {
-				vgl_uncached_tex_tail = tex->prev;
-			}
-			if (tex->next) {
-				tex->next->prev = tex->prev;
-			}
-			if (tex->prev) {
-				tex->prev->next = tex->next;
-			}
-			tex->next = NULL;
-			tex->prev = NULL;
 		}
+		vgl_tex_cache_unlink(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
 		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {

@@ -38,7 +38,7 @@
 #include "stb_dxt.h"
 
 #ifdef HAVE_TEX_CACHE
-uint32_t vgl_tex_cache_freq = 3600; // Number of frames prior a texture becomes cacheable if not used
+uint32_t vgl_tex_cache_freq = 300; // Number of frames prior a texture becomes cacheable if not used
 #endif
 
 #define vgl_alloc_attempt(alignment, size, type) \
@@ -140,43 +140,161 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 }
 
 #ifdef HAVE_TEX_CACHE
-static inline __attribute__((always_inline)) uint32_t vgl_cache_old_textures(size_t size) {
-	// Cache any unused texture to free enough space
-	uint32_t cached_elements = 0;
-	uint32_t cached_bytes = 0;
-	while (vgl_uncached_tex_head && cached_bytes < size) {
-		texture *tex = vgl_uncached_tex_head; // Just some readability sugar
-		if ((tex->last_frame == OBJ_NOT_USED && tex->upload_frame != vgl_framecount) || (vgl_framecount - tex->last_frame > vgl_tex_cache_freq && tex->last_frame < OBJ_CACHED)) {
-			if (tex->next) {
-				tex->next->prev = NULL;
-			}
-			tex->last_frame = OBJ_CACHED;
-			SceGxmTextureFormat tex_format = vglGetTexFormat(&tex->gxm_tex);
-			uint8_t bpp = tex_format_to_bytespp(tex_format);
-			uint32_t orig_w, orig_h;
-			vglGetTexSizes(&tex->gxm_tex, &orig_w, &orig_h);
-			uint32_t size = VGL_ALIGN(orig_w, 8) * bpp * orig_h;
-			char fname[256], hash_str[24];
-			uint64_t hash = XXH3_64bits(tex->data, size);
-			sprintf(hash_str, "%llX", hash);
-			sprintf(fname, "%s/%c%c", vgl_file_cache_path, hash_str[0], hash_str[1]);
-			sceIoMkdir(fname, 0777);
-			sprintf(fname, "%s/%c%c/%s.raw", vgl_file_cache_path, hash_str[0], hash_str[1], hash_str);
-			SceUID f = sceIoOpen(fname, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
-			sceIoWrite(f, tex->data, size);
-			sceIoClose(f);
-			vgl_free(tex->data);
-			tex->hash = hash;
-			tex->prev = NULL;
-			tex->next = NULL;
-			cached_elements++;
-			cached_bytes += size;
-		} else {
-			break;
+// Totals since start
+uint32_t vgl_tex_cache_evictions = 0, vgl_tex_cache_evicted_kib = 0, vgl_tex_cache_writes = 0;
+uint32_t vgl_tex_cache_restores = 0, vgl_tex_cache_restored_kib = 0, vgl_tex_cache_failures = 0;
+uint32_t vgl_tex_cache_evict_ms = 0, vgl_tex_cache_restore_ms = 0;
+static uint32_t tex_cache_upload_seq = 0;
+
+// A texture just uploaded may still receive its other mip levels: leave the last ones alone
+#define TEX_CACHE_RECENT_UPLOADS 8
+// Not worth a file
+#define TEX_CACHE_MIN_SIZE (16 * 1024)
+
+void vgl_tex_cache_unlink(texture *tex) {
+	if (!tex->prev && !tex->next && vgl_uncached_tex_head != tex)
+		return;
+	if (tex == vgl_uncached_tex_head)
+		vgl_uncached_tex_head = tex->next;
+	if (tex == vgl_uncached_tex_tail)
+		vgl_uncached_tex_tail = tex->prev;
+	if (tex->next)
+		tex->next->prev = tex->prev;
+	if (tex->prev)
+		tex->prev->next = tex->next;
+	tex->next = NULL;
+	tex->prev = NULL;
+}
+
+// (Re)inserts a texture as the newest one in memory
+void vgl_tex_cache_link(texture *tex) {
+	vgl_tex_cache_unlink(tex);
+	tex->upload_frame = vgl_framecount;
+	tex->upload_seq = ++tex_cache_upload_seq;
+	tex->prev = vgl_uncached_tex_tail;
+	if (tex->prev)
+		tex->prev->next = tex;
+	else
+		vgl_uncached_tex_head = tex;
+	tex->next = NULL;
+	vgl_uncached_tex_tail = tex;
+}
+
+static void tex_cache_fname(char *fname, uint64_t hash, uint32_t size, GLboolean dir_only) {
+	if (dir_only)
+		sprintf(fname, "%s/%02X", vgl_file_cache_path, (unsigned)(hash & 0xFF));
+	else
+		sprintf(fname, "%s/%02X/%016llX_%X.raw", vgl_file_cache_path, (unsigned)(hash & 0xFF), hash, (unsigned)size);
+}
+
+// pass 0: never drawn since its upload; pass 1: not drawn for vgl_tex_cache_freq frames
+static GLboolean tex_cache_eligible(texture *tex, int pass) {
+	if (!tex->data || tex->status != TEX_VALID || tex->ref_counter || tex->palette_data || tex->write_cb || tex->faces_counter || tex->dirty)
+		return GL_FALSE;
+	if (pass == 0) {
+		if (tex->last_frame != OBJ_NOT_USED || tex_cache_upload_seq - tex->upload_seq < TEX_CACHE_RECENT_UPLOADS)
+			return GL_FALSE;
+	} else if (tex->last_frame >= OBJ_CACHED || vgl_framecount - tex->last_frame <= vgl_tex_cache_freq) {
+		return GL_FALSE;
+	}
+#ifdef HAVE_DEPTH_TEXTURES
+	if (vgl_is_depth_texture(tex))
+		return GL_FALSE;
+#endif
+	// Memory of the application (vglOverloadTexDataPointer) is not ours to free
+	if (vgl_mem_get_type_by_addr(tex->data) == (vglMemType)-1)
+		return GL_FALSE;
+	return GL_TRUE;
+}
+
+// Writes the whole allocation (every mip level, whatever the format) unless a file with
+// this content exists already, then frees it. Returns the bytes freed
+static uint32_t tex_cache_evict_one(texture *tex) {
+	uint32_t size = vgl_malloc_usable_size(tex->data);
+	if (size < TEX_CACHE_MIN_SIZE)
+		return 0;
+	uint64_t hash = XXH3_64bits(tex->data, size);
+	char fname[320];
+	SceIoStat st;
+	tex_cache_fname(fname, hash, size, GL_FALSE);
+	if (sceIoGetstat(fname, &st) < 0 || (uint32_t)st.st_size != size) {
+		char dname[300];
+		tex_cache_fname(dname, hash, size, GL_TRUE);
+		sceIoMkdir(dname, 0777);
+		SceUID f = sceIoOpen(fname, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
+		if (f < 0) {
+			vgl_tex_cache_failures++;
+			return 0;
+		}
+		int written = sceIoWrite(f, tex->data, size);
+		sceIoClose(f);
+		if (written != (int)size) {
+			sceIoRemove(fname);
+			vgl_tex_cache_failures++;
+			return 0;
+		}
+		vgl_tex_cache_writes++;
+	}
+	vgl_tex_cache_unlink(tex);
+	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
+	vgl_free(tex->data);
+	tex->hash = hash;
+	tex->upload_seq = size;
+	tex->last_frame = OBJ_CACHED;
+	vgl_tex_cache_evictions++;
+	vgl_tex_cache_evicted_kib += size >> 10;
+	return size;
+}
+
+uint32_t vgl_tex_cache_evict(uint32_t bytes) {
+	uint32_t freed = 0;
+	uint32_t start = sceKernelGetProcessTimeLow();
+	for (int pass = 0; pass < 2 && freed < bytes; pass++) {
+		texture *tex = vgl_uncached_tex_head;
+		while (tex && freed < bytes) {
+			texture *next = tex->next;
+			if (tex_cache_eligible(tex, pass))
+				freed += tex_cache_evict_one(tex);
+			tex = next;
 		}
 	}
-	vgl_log("%s:%d gpu_alloc_mapped_aligned failed with a requested size of %u bytes, cached %d textures to recover %d bytes.\n", __FILE__, __LINE__, size, cached_elements, cached_bytes);
-	return cached_bytes;
+	if (freed)
+		vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
+	return freed;
+}
+
+void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
+GLboolean vgl_tex_cache_restore(texture *tex) {
+	uint32_t size = tex->upload_seq;
+	uint32_t start = sceKernelGetProcessTimeLow();
+	char fname[320];
+	tex_cache_fname(fname, tex->hash, size, GL_FALSE);
+	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+	if (f < 0) {
+		vgl_tex_cache_failures++;
+		return GL_FALSE;
+	}
+	void *data = gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size);
+	if (!data) {
+		sceIoClose(f);
+		vgl_tex_cache_failures++;
+		return GL_FALSE;
+	}
+	int got = sceIoRead(f, data, size);
+	sceIoClose(f);
+	if (got != (int)size) {
+		vgl_free(data);
+		vgl_tex_cache_failures++;
+		return GL_FALSE;
+	}
+	sceGxmTextureSetData(&tex->gxm_tex, data);
+	tex->data = data;
+	tex->last_frame = OBJ_NOT_USED;
+	vgl_tex_cache_link(tex);
+	vgl_tex_cache_restores++;
+	vgl_tex_cache_restored_kib += size >> 10;
+	vgl_tex_cache_restore_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
+	return GL_TRUE;
 }
 #endif
 
@@ -315,6 +433,18 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 	if (res) {
 		return res;
 	}
+#ifdef HAVE_TEX_CACHE
+	// Full: textures nobody draws go to storage before more memory is taken from the
+	// system or the newlib heap (a little more each round: freed bytes may be scattered)
+	for (int round = 0; round < 4; round++) {
+		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
+			break;
+		res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
+		if (res) {
+			return res;
+		}
+	}
+#endif
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	// Still full: more memory from the system, before the newlib heap
 	if (vgl_mem_grow(size + alignment)) {
@@ -333,7 +463,7 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 	}
 	
 #ifdef HAVE_TEX_CACHE
-	if (vgl_cache_old_textures(size) >= size) {
+	if (vgl_tex_cache_evict(size + alignment) >= size) {
 		return gpu_alloc_mapped_aligned_for_cpu(alignment, size);
 	}
 #endif
@@ -366,6 +496,18 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	if (res) {
 		return res;
 	}
+#ifdef HAVE_TEX_CACHE
+	// Full: textures nobody draws go to storage before more memory is taken from the
+	// system or the newlib heap (a little more each round: freed bytes may be scattered)
+	for (int round = 0; round < 4; round++) {
+		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
+			break;
+		res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
+		if (res) {
+			return res;
+		}
+	}
+#endif
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	// Still full: more memory from the system, before the newlib heap
 	if (vgl_mem_grow(size + alignment)) {
@@ -384,7 +526,7 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	}
 	
 #ifdef HAVE_TEX_CACHE
-	if (vgl_cache_old_textures(size) >= size) {
+	if (vgl_tex_cache_evict(size + alignment) >= size) {
 		return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
 	}
 #endif
@@ -837,6 +979,11 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
 }
 
 void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
+#ifdef HAVE_TEX_CACHE
+	if (mip_level) {
+		restore_tex_cache(tex)
+	}
+#endif
 	// If there's already a texture in passed texture object we first dealloc it
 	if (tex->status == TEX_VALID && !mip_level)
 		gpu_free_texture_data(tex);
@@ -982,6 +1129,9 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 }
 
 void gpu_alloc_mipmaps(int level, texture *tex) {
+#ifdef HAVE_TEX_CACHE
+	restore_tex_cache(tex)
+#endif
 #ifdef HAVE_DEPTH_TEXTURES
 	if (vgl_is_depth_texture(tex)) { SET_GL_ERROR(GL_INVALID_OPERATION) }
 #endif

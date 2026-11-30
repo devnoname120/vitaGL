@@ -1209,6 +1209,9 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 			texture_unit *tex_unit = &texture_units[(int)p->vert_texunits[i]->sampler_index];
 			uint8_t tex_type = p->vert_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
 			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
+#ifdef HAVE_TEX_CACHE
+			restore_tex_cache(tex);
+#endif
 #ifndef TEXTURES_SPEEDHACK
 			tex->last_frame = vgl_framecount;
 #endif
@@ -1469,6 +1472,9 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 			texture_unit *tex_unit = &texture_units[(int)p->vert_texunits[i]->sampler_index];
 			uint8_t tex_type = p->vert_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
 			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
+#ifdef HAVE_TEX_CACHE
+			restore_tex_cache(tex);
+#endif
 #ifndef TEXTURES_SPEEDHACK
 			tex->last_frame = vgl_framecount;
 #endif
@@ -1765,6 +1771,9 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			texture_unit *tex_unit = &texture_units[(int)p->vert_texunits[i]->sampler_index];
 			uint8_t tex_type = p->vert_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
 			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
+#ifdef HAVE_TEX_CACHE
+			restore_tex_cache(tex);
+#endif
 #ifndef TEXTURES_SPEEDHACK
 			tex->last_frame = vgl_framecount;
 #endif
@@ -2097,6 +2106,9 @@ void _vglDrawObjects_CustomShadersIMPL() {
 		if (p->frag_texunits[i]) {
 #endif
 			texture *tex = &texture_slots[texture_units[i].tex_id[0]];
+#ifdef HAVE_TEX_CACHE
+			restore_tex_cache(tex);
+#endif
 #ifndef TEXTURES_SPEEDHACK
 			tex->last_frame = vgl_framecount;
 #endif

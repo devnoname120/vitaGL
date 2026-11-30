@@ -2739,6 +2739,9 @@ void *vglGetTexDataPointer(GLenum target) {
 #ifdef HAVE_UNPURE_TEXFORMATS
 	case GL_TEXTURE_1D:
 #endif
+#ifdef HAVE_TEX_CACHE
+		restore_tex_cache(tex)
+#endif
 		return tex->data;
 	default:
 		SET_GL_ERROR_WITH_RET(GL_INVALID_ENUM, NULL)

@@ -195,6 +195,7 @@ typedef struct texture {
 #endif
 #ifdef HAVE_TEX_CACHE
 	uint32_t upload_frame;
+	uint32_t upload_seq; // Upload order while in memory, stored size in bytes while file cached
 	uint64_t hash;
 	struct texture *next;
 	struct texture *prev;
@@ -229,32 +230,18 @@ extern texture *vgl_uncached_tex_head;
 extern texture *vgl_uncached_tex_tail;
 extern uint32_t vgl_tex_cache_freq; // Number of frames prior a texture becomes cacheable if not used
 
-#define mark_as_cacheable(tex) \
-	tex->upload_frame = vgl_framecount; \
-	tex->prev = vgl_uncached_tex_tail; \
-	if (tex->prev) \
-		tex->prev->next = tex; \
-	else \
-		vgl_uncached_tex_head = tex; \
-	tex->next = NULL; \
-	vgl_uncached_tex_tail = tex;
-
+// Texture file cache (utils/gpu_utils.c): a texture in memory is linked in upload order;
+// under memory pressure the ones never drawn, then the ones not drawn for
+// vgl_tex_cache_freq frames, are written to storage and freed, and read back on next use
+struct texture;
+void vgl_tex_cache_link(struct texture *tex);
+void vgl_tex_cache_unlink(struct texture *tex);
+GLboolean vgl_tex_cache_restore(struct texture *tex);
+uint32_t vgl_tex_cache_evict(uint32_t bytes);
+#define mark_as_cacheable(tex) vgl_tex_cache_link(tex);
 #define restore_tex_cache(tex) \
-	if (tex->last_frame == OBJ_CACHED) { \
-		char fname[256], hash[24]; \
-		sprintf(hash, "%llX", tex->hash); \
-		sprintf(fname, "%s/%c%c/%s.raw", vgl_file_cache_path, hash[0], hash[1], hash); \
-		SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777); \
-		size_t sz = sceIoLseek(f, 0, SCE_SEEK_END); \
-		sceIoLseek(f, 0, SCE_SEEK_SET); \
-		void *texture_data = gpu_alloc_mapped_for_gpu(sz); \
-		sceIoRead(f, texture_data, sz); \
-		sceIoClose(f); \
-		sceIoRemove(fname); \
-		sceGxmTextureSetData(&tex->gxm_tex, texture_data); \
-		tex->data = texture_data; \
-		tex->last_frame = OBJ_NOT_USED; \
-		mark_as_cacheable(tex) \
+	if ((tex)->last_frame == OBJ_CACHED) { \
+		vgl_tex_cache_restore(tex); \
 	}
 #endif
 
@@ -1391,6 +1378,9 @@ static inline __attribute__((always_inline)) uint32_t get_color_from_texture(Sce
 }
 
 static inline __attribute__((always_inline)) void _glFramebufferTexture2D(framebuffer *fb, GLenum attachment, texture *tex, GLuint tex_id) {
+#ifdef HAVE_TEX_CACHE
+	restore_tex_cache(tex)
+#endif
 	// Extracting texture data
 	int old_w = fb->width, old_h = fb->height;
 	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);

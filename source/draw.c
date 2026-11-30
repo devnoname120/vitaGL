@@ -609,6 +609,9 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
 		if (ffp_vertex_attrib_state & (1 << FFP_ATTRIB_TEX0)) {
 			if (texture_slots[tex_unit->tex_id[0]].status != TEX_VALID)
 				return;
+#ifdef HAVE_TEX_CACHE
+			restore_tex_cache((&texture_slots[tex_unit->tex_id[0]]));
+#endif
 #ifndef TEXTURES_SPEEDHACK
 			texture_slots[tex_unit->tex_id[0]].last_frame = vgl_framecount;
 #endif
