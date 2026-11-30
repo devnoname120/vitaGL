@@ -226,6 +226,7 @@ static tm_block_t *heap_blk_new(void) {
 // Blocks never merge across two extents: each has its own bounds.
 #define VGL_GROW_MAX_EXTENTS 64
 #define VGL_GROW_STEP (2 * 1024 * 1024)
+#define VGL_GROW_MAX_EXTENTS_OR_0 VGL_GROW_MAX_EXTENTS
 static uintptr_t grow_base[VGL_GROW_MAX_EXTENTS], grow_end[VGL_GROW_MAX_EXTENTS];
 static int grow_count = 0;
 #ifndef HAVE_SINGLE_THREADED_GC
@@ -233,6 +234,10 @@ static SceKernelLwMutexWork grow_mutex;
 #endif
 uint32_t vgl_grow_user_floor = 12 * 1024 * 1024; // User memory left to the system and the application
 uint32_t vgl_grow_cdram_floor = 0; // CDRAM left to the system
+#endif
+
+#ifndef VGL_GROW_MAX_EXTENTS_OR_0
+#define VGL_GROW_MAX_EXTENTS_OR_0 0
 #endif
 
 // Bounds of the memory a block of this type at this address may merge within
@@ -765,6 +770,41 @@ GLboolean vgl_mem_grow(size_t size) {
 	}
 	tm_unlock_mutex(&grow_mutex)
 	return res;
+}
+#endif
+
+#ifdef HAVE_CUSTOM_HEAP
+// Visits the blocks of a pool in address order (each extent of the grown pool on its own,
+// begin_run() between them) under the pool's lock: the callback must not allocate or free
+void vgl_mem_walk(vglMemType type, void (*block_cb)(void *ctx, uintptr_t base, uint32_t size, GLboolean used), void (*begin_run)(void *ctx), void *ctx) {
+	if (type >= VGL_MEM_ALL - 1)
+		return;
+	tm_lock_mutex(&tm_mutexes[type])
+	uintptr_t lo[1 + VGL_GROW_MAX_EXTENTS_OR_0], hi[1 + VGL_GROW_MAX_EXTENTS_OR_0];
+	int ranges = 0;
+	if (mempool_addr[type] && mempool_end[type] > mempool_addr[type]) {
+		lo[ranges] = (uintptr_t)mempool_addr[type];
+		hi[ranges++] = (uintptr_t)mempool_end[type];
+	}
+#ifdef HAVE_GROW_POOL
+	if (type == VGL_MEM_BUDGET)
+		for (int i = 0; i < grow_count; i++) {
+			lo[ranges] = grow_base[i];
+			hi[ranges++] = grow_end[i];
+		}
+#endif
+	for (int r = 0; r < ranges; r++) {
+		begin_run(ctx);
+		uintptr_t addr = lo[r];
+		while (addr < hi[r]) {
+			tm_block_t *block = *(tm_block_t **)addr;
+			if (!block || block->base != addr || !block->size)
+				break; // Not a block boundary: stop rather than read garbage
+			block_cb(ctx, block->base, block->size, block->used);
+			addr += block->size;
+		}
+	}
+	tm_unlock_mutex(&tm_mutexes[type])
 }
 #endif
 

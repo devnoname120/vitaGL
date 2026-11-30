@@ -118,6 +118,9 @@ GLboolean vgl_mem_grow(size_t size);
 #endif
 
 size_t vgl_malloc_usable_size(void *ptr);
+#ifdef HAVE_CUSTOM_HEAP
+void vgl_mem_walk(vglMemType type, void (*block_cb)(void *ctx, uintptr_t base, uint32_t size, GLboolean used), void (*begin_run)(void *ctx), void *ctx);
+#endif
 void *vgl_malloc(size_t size, vglMemType type);
 void *vgl_calloc(size_t num, size_t size, vglMemType type);
 void *vgl_memalign(size_t alignment, size_t size, vglMemType type);

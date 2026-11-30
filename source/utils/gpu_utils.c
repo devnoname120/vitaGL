@@ -141,7 +141,7 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 
 #ifdef HAVE_TEX_CACHE
 // Totals since start
-uint32_t vgl_tex_cache_short_census[11], vgl_tex_cache_shortfalls = 0;
+uint32_t vgl_tex_cache_short_census[11], vgl_tex_cache_shortfalls = 0, vgl_tex_cache_windows = 0;
 void vgl_tex_cache_census(uint32_t out[9]);
 static GLboolean tex_cache_eligible(texture *tex, int pass);
 uint32_t vgl_tex_cache_evictions = 0, vgl_tex_cache_evicted_kib = 0, vgl_tex_cache_writes = 0;
@@ -367,6 +367,110 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 		vgl_tex_cache_short_census[10] = freed >> 10;
 		vgl_tex_cache_shortfalls++;
 	}
+	return freed;
+}
+
+// Room for one contiguous allocation of the application in a pool (vgl_mem_walk): the window
+// of at least `size` bytes made only of free blocks and of textures that may be evicted now,
+// with the fewest texture bytes in it; those textures are evicted. Returns the bytes evicted,
+// or UINT32_MAX when no such window exists. dry_run only measures
+typedef struct {
+	uintptr_t base;
+	texture *tex;
+} tex_cache_addr;
+static tex_cache_addr tex_cache_addrs[TEXTURES_NUM];
+static int tex_cache_addr_count;
+static int tex_cache_addr_cmp(const void *a, const void *b) {
+	uintptr_t x = ((const tex_cache_addr *)a)->base, y = ((const tex_cache_addr *)b)->base;
+	return x < y ? -1 : x > y;
+}
+static texture *tex_cache_at(uintptr_t base) {
+	int lo = 0, hi = tex_cache_addr_count - 1;
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2;
+		if (tex_cache_addrs[mid].base == base)
+			return tex_cache_addrs[mid].tex;
+		if (tex_cache_addrs[mid].base < base)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	return NULL;
+}
+#define TEX_CACHE_RUN_BLOCKS 4096
+typedef struct {
+	uint32_t need, best_cost, run_len, run_cost;
+	uintptr_t best_lo, best_hi;
+	int head, count; // ring of the current window's blocks
+	uintptr_t base[TEX_CACHE_RUN_BLOCKS];
+	uint32_t size[TEX_CACHE_RUN_BLOCKS], cost[TEX_CACHE_RUN_BLOCKS];
+} tex_cache_window;
+static tex_cache_window tex_cache_win;
+static void tex_cache_window_reset(void *ctx) {
+	tex_cache_window *w = (tex_cache_window *)ctx;
+	w->head = w->count = 0;
+	w->run_len = w->run_cost = 0;
+}
+static void tex_cache_window_block(void *ctx, uintptr_t base, uint32_t size, GLboolean used) {
+	tex_cache_window *w = (tex_cache_window *)ctx;
+	uint32_t cost = 0;
+	if (used) {
+		if (!tex_cache_at(base)) {
+			tex_cache_window_reset(w);
+			return;
+		}
+		cost = size;
+	}
+	if (w->count == TEX_CACHE_RUN_BLOCKS) { // Too many blocks: drop the oldest
+		w->run_len -= w->size[w->head];
+		w->run_cost -= w->cost[w->head];
+		w->head = (w->head + 1) % TEX_CACHE_RUN_BLOCKS;
+		w->count--;
+	}
+	int i = (w->head + w->count) % TEX_CACHE_RUN_BLOCKS;
+	w->base[i] = base;
+	w->size[i] = size;
+	w->cost[i] = cost;
+	w->count++;
+	w->run_len += size;
+	w->run_cost += cost;
+	// Shortest window ending here that is still large enough
+	while (w->count > 1 && w->run_len - w->size[w->head] >= w->need) {
+		w->run_len -= w->size[w->head];
+		w->run_cost -= w->cost[w->head];
+		w->head = (w->head + 1) % TEX_CACHE_RUN_BLOCKS;
+		w->count--;
+	}
+	if (w->run_len >= w->need && w->run_cost < w->best_cost) {
+		w->best_cost = w->run_cost;
+		w->best_lo = w->base[w->head];
+		w->best_hi = base + size;
+	}
+}
+uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run) {
+	tex_cache_addr_count = 0;
+	for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
+		if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_malloc_usable_size(tex->data) < TEX_CACHE_MIN_SIZE)
+			continue;
+		if (!tex_cache_eligible(tex, 0) && !tex_cache_eligible(tex, 3))
+			continue;
+		tex_cache_addrs[tex_cache_addr_count].base = (uintptr_t)tex->data - 4; // custom heap block header
+		tex_cache_addrs[tex_cache_addr_count++].tex = tex;
+	}
+	qsort(tex_cache_addrs, tex_cache_addr_count, sizeof(tex_cache_addr), tex_cache_addr_cmp);
+	tex_cache_window *w = &tex_cache_win;
+	w->need = size + 4096 + 16; // alignment and the block's header and footer
+	w->best_cost = UINT32_MAX;
+	tex_cache_window_reset(w);
+	vgl_mem_walk(type, tex_cache_window_block, tex_cache_window_reset, w);
+	if (w->best_cost == UINT32_MAX || dry_run || !w->best_cost)
+		return w->best_cost;
+	uint32_t freed = 0, start = sceKernelGetProcessTimeLow();
+	for (int i = 0; i < tex_cache_addr_count; i++)
+		if (tex_cache_addrs[i].base >= w->best_lo && tex_cache_addrs[i].base < w->best_hi)
+			freed += tex_cache_evict_one(tex_cache_addrs[i].tex);
+	vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
+	vgl_tex_cache_windows++;
 	return freed;
 }
 

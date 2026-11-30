@@ -240,6 +240,7 @@ void vgl_tex_cache_unlink(struct texture *tex);
 GLboolean vgl_tex_cache_restore(struct texture *tex);
 uint32_t vgl_tex_cache_evict(uint32_t bytes);
 void vgl_tex_cache_census(uint32_t out[9]);
+uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run);
 void vgl_tex_cache_service(void);
 // The content is about to change: the stored copy no longer matches
 #define tex_cache_modified(tex) (tex)->stored = GL_FALSE;
