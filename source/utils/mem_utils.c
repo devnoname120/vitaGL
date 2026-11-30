@@ -231,7 +231,7 @@ static int grow_count = 0;
 #ifndef HAVE_SINGLE_THREADED_GC
 static SceKernelLwMutexWork grow_mutex;
 #endif
-uint32_t vgl_grow_user_floor = 4 * 1024 * 1024; // User memory left to the system
+uint32_t vgl_grow_user_floor = 12 * 1024 * 1024; // User memory left to the system and the application
 uint32_t vgl_grow_cdram_floor = 0; // CDRAM left to the system
 #endif
 

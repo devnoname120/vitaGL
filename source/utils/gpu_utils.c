@@ -291,15 +291,23 @@ static uint64_t tex_cache_store(const void *data, uint32_t size) {
 	return record.where;
 }
 
-// pass 0: never drawn since its upload; pass 1: not drawn for vgl_tex_cache_freq frames
+// pass 0: never drawn since its upload; then not drawn for vgl_tex_cache_freq frames, for a
+// fifth of that, and last for more frames than the purge delay (nothing queued reads it):
+// an application that draws with every texture once after a load would otherwise need
+// them all in memory for vgl_tex_cache_freq frames
+#define TEX_CACHE_PASSES 4
 static GLboolean tex_cache_eligible(texture *tex, int pass) {
 	if (!tex->data || tex->status != TEX_VALID || tex->ref_counter || tex->palette_data || tex->write_cb || tex->faces_counter || tex->dirty)
 		return GL_FALSE;
 	if (pass == 0) {
 		if (tex->last_frame != OBJ_NOT_USED || tex_cache_upload_seq - tex->upload_seq < TEX_CACHE_RECENT_UPLOADS)
 			return GL_FALSE;
-	} else if (tex->last_frame >= OBJ_CACHED || vgl_framecount - tex->last_frame <= vgl_tex_cache_freq) {
-		return GL_FALSE;
+	} else {
+		uint32_t frames = pass == 1 ? vgl_tex_cache_freq : pass == 2 ? vgl_tex_cache_freq / 5 : FRAME_PURGE_FREQ + 1;
+		if (frames < FRAME_PURGE_FREQ + 1)
+			frames = FRAME_PURGE_FREQ + 1;
+		if (tex->last_frame >= OBJ_CACHED || vgl_framecount - tex->last_frame <= frames)
+			return GL_FALSE;
 	}
 #ifdef HAVE_DEPTH_TEXTURES
 	if (vgl_is_depth_texture(tex))
@@ -335,7 +343,7 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 	uint32_t freed = 0;
 	uint32_t start = sceKernelGetProcessTimeLow();
-	for (int pass = 0; pass < 2 && freed < bytes; pass++) {
+	for (int pass = 0; pass < TEX_CACHE_PASSES && freed < bytes; pass++) {
 		texture *tex = vgl_uncached_tex_head;
 		while (tex && freed < bytes) {
 			texture *next = tex->next;
