@@ -196,7 +196,8 @@ typedef struct texture {
 #ifdef HAVE_TEX_CACHE
 	uint32_t upload_frame;
 	uint32_t upload_seq; // Upload order while in memory
-	uint64_t hash; // While file cached: offset in the pack file << 24 | size
+	uint64_t hash; // Where it is in the pack file: offset << 24 | size (valid while file cached or stored)
+	GLboolean stored; // In memory, and the pack file still has this exact content
 	struct texture *next;
 	struct texture *prev;
 #endif
@@ -238,6 +239,9 @@ void vgl_tex_cache_link(struct texture *tex);
 void vgl_tex_cache_unlink(struct texture *tex);
 GLboolean vgl_tex_cache_restore(struct texture *tex);
 uint32_t vgl_tex_cache_evict(uint32_t bytes);
+void vgl_tex_cache_service(void);
+// The content is about to change: the stored copy no longer matches
+#define tex_cache_modified(tex) (tex)->stored = GL_FALSE;
 #define mark_as_cacheable(tex) vgl_tex_cache_link(tex);
 #define restore_tex_cache(tex) \
 	if ((tex)->last_frame == OBJ_CACHED) { \

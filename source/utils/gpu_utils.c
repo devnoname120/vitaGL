@@ -171,6 +171,7 @@ void vgl_tex_cache_link(texture *tex) {
 	vgl_tex_cache_unlink(tex);
 	tex->upload_frame = vgl_framecount;
 	tex->upload_seq = ++tex_cache_upload_seq;
+	tex->stored = GL_FALSE;
 	tex->prev = vgl_uncached_tex_tail;
 	if (tex->prev)
 		tex->prev->next = tex;
@@ -196,6 +197,7 @@ static uint64_t tex_cache_pack_size = 0, tex_cache_index_size = 0;
 static tex_cache_record tex_cache_table[TEX_CACHE_TABLE_SIZE];
 static uint32_t tex_cache_table_used = 0;
 static GLboolean tex_cache_unusable = GL_FALSE;
+static uint8_t tex_cache_bounce[128 * 1024] __attribute__((aligned(64)));
 
 static tex_cache_record *tex_cache_find(uint64_t hash, uint32_t size, GLboolean for_insert) {
 	uint32_t slot = (uint32_t)(hash ^ (hash >> 32)) & (TEX_CACHE_TABLE_SIZE - 1);
@@ -325,7 +327,8 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	uint32_t size = vgl_malloc_usable_size(tex->data);
 	if (size < TEX_CACHE_MIN_SIZE)
 		return 0;
-	uint64_t where = tex_cache_store(tex->data, size);
+	// Unchanged since it was read back: nothing to hash or write
+	uint64_t where = tex->stored && (uint32_t)(tex->hash & 0xFFFFFF) == size ? tex->hash : tex_cache_store(tex->data, size);
 	if (!where) {
 		vgl_tex_cache_failures++;
 		return 0;
@@ -357,6 +360,19 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 	return freed;
 }
 
+// Another thread of the application (one that makes no GL calls) asks for memory by setting
+// vgl_tex_cache_request to a byte count; the GL thread evicts on its next allocation or swap
+// and counts the request in vgl_tex_cache_served
+volatile uint32_t vgl_tex_cache_request = 0, vgl_tex_cache_served = 0;
+void vgl_tex_cache_service(void) {
+	uint32_t bytes = vgl_tex_cache_request;
+	if (bytes) {
+		vgl_tex_cache_evict(bytes);
+		vgl_tex_cache_request = 0;
+		vgl_tex_cache_served++;
+	}
+}
+
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
 GLboolean vgl_tex_cache_restore(texture *tex) {
 	uint32_t size = (uint32_t)(tex->hash & 0xFFFFFF);
@@ -366,15 +382,24 @@ GLboolean vgl_tex_cache_restore(texture *tex) {
 		vgl_tex_cache_failures++;
 		return GL_FALSE;
 	}
-	if (sceIoPread(tex_cache_pack, data, size, (SceOff)(tex->hash >> 24)) != (int)size) {
-		vgl_free(data);
-		vgl_tex_cache_failures++;
-		return GL_FALSE;
+	// Through cached memory: reading a file straight into the uncached pools is several times slower
+	for (uint32_t done = 0; done < size;) {
+		uint32_t part = size - done < sizeof(tex_cache_bounce) ? size - done : sizeof(tex_cache_bounce);
+		if (sceIoPread(tex_cache_pack, tex_cache_bounce, part, (SceOff)((tex->hash >> 24) + done)) != (int)part) {
+			vgl_free(data);
+			vgl_tex_cache_failures++;
+			return GL_FALSE;
+		}
+		vgl_fast_memcpy((uint8_t *)data + done, tex_cache_bounce, part);
+		done += part;
 	}
 	sceGxmTextureSetData(&tex->gxm_tex, data);
 	tex->data = data;
 	tex->last_frame = OBJ_NOT_USED;
+	uint64_t where = tex->hash;
 	vgl_tex_cache_link(tex);
+	tex->hash = where;
+	tex->stored = GL_TRUE;
 	vgl_tex_cache_restores++;
 	vgl_tex_cache_restored_kib += size >> 10;
 	vgl_tex_cache_restore_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
@@ -508,6 +533,9 @@ static void *gpu_alloc_mapped_aligned_after_gc(size_t alignment, size_t size, GL
 #endif
 
 void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+#ifdef HAVE_TEX_CACHE
+	vgl_tex_cache_service();
+#endif
 #ifdef HAVE_GC_BEFORE_EXTRA_MEM
 	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
 	if (res) {
@@ -571,6 +599,9 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 }
 
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
+#ifdef HAVE_TEX_CACHE
+	vgl_tex_cache_service();
+#endif
 #ifdef HAVE_GC_BEFORE_EXTRA_MEM
 	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
 	if (res) {

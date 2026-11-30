@@ -1004,6 +1004,7 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
 
 #ifdef HAVE_TEX_CACHE
 	restore_tex_cache(tex);
+	tex_cache_modified(tex)
 #endif
 
 #ifndef TEXTURES_SPEEDHACK
@@ -2741,6 +2742,7 @@ void *vglGetTexDataPointer(GLenum target) {
 #endif
 #ifdef HAVE_TEX_CACHE
 		restore_tex_cache(tex)
+		tex_cache_modified(tex)
 #endif
 		return tex->data;
 	default:

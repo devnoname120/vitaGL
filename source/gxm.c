@@ -664,6 +664,7 @@ void scene_reset(void) {
 #endif
 #ifdef HAVE_TEX_CACHE
 			restore_tex_cache(active_write_fb->tex);
+			tex_cache_modified(active_write_fb->tex)
 #endif
 #ifndef TEXTURES_SPEEDHACK
 			active_write_fb->tex->last_frame = vgl_framecount;
@@ -801,6 +802,9 @@ void vglSetDisplayBufferCount(int count) {
 }
 
 void vglSwapBuffers(GLboolean has_commondialog) {
+#ifdef HAVE_TEX_CACHE
+	vgl_tex_cache_service();
+#endif
 	THREAD_SAFE()
 
 #ifndef SKIP_SPLASHSCREEN
