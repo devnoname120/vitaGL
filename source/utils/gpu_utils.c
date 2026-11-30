@@ -141,6 +141,9 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 
 #ifdef HAVE_TEX_CACHE
 // Totals since start
+uint32_t vgl_tex_cache_short_census[11], vgl_tex_cache_shortfalls = 0;
+void vgl_tex_cache_census(uint32_t out[9]);
+static GLboolean tex_cache_eligible(texture *tex, int pass);
 uint32_t vgl_tex_cache_evictions = 0, vgl_tex_cache_evicted_kib = 0, vgl_tex_cache_writes = 0;
 uint32_t vgl_tex_cache_restores = 0, vgl_tex_cache_restored_kib = 0, vgl_tex_cache_failures = 0;
 uint32_t vgl_tex_cache_evict_ms = 0, vgl_tex_cache_restore_ms = 0;
@@ -357,6 +360,13 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 	}
 	if (freed)
 		vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
+	// Fell short: where the rest of the texture memory is, for the application's diagnostics
+	if (freed < bytes) {
+		vgl_tex_cache_census(vgl_tex_cache_short_census);
+		vgl_tex_cache_short_census[9] = bytes >> 10;
+		vgl_tex_cache_short_census[10] = freed >> 10;
+		vgl_tex_cache_shortfalls++;
+	}
 	return freed;
 }
 
@@ -370,6 +380,40 @@ void vgl_tex_cache_service(void) {
 		vgl_tex_cache_evict(bytes);
 		vgl_tex_cache_request = 0;
 		vgl_tex_cache_served++;
+	}
+}
+
+// Where texture memory is (KiB, count in [7] and [8]): [0] resident in a vitaGL pool, [1] of it
+// in the cache list, [2] of that evictable now, [3] drawn in the last FRAME_PURGE_FREQ + 1 frames,
+// [4] smaller than TEX_CACHE_MIN_SIZE, [5] not in the list (render targets, palettes, callbacks),
+// [6] in the list but not evictable for another reason; [7] resident textures, [8] in the file
+void vgl_tex_cache_census(uint32_t out[9]) {
+	for (int i = 0; i < 9; i++)
+		out[i] = 0;
+	for (int i = 0; i < TEXTURES_NUM; i++) {
+		texture *tex = &texture_slots[i];
+		if (tex->last_frame == OBJ_CACHED) {
+			out[8]++;
+			continue;
+		}
+		if (!tex->data || vgl_mem_get_type_by_addr(tex->data) == (vglMemType)-1)
+			continue;
+		uint32_t kib = vgl_malloc_usable_size(tex->data) >> 10;
+		out[0] += kib;
+		out[7]++;
+		if (tex != vgl_uncached_tex_head && !tex->prev) {
+			out[5] += kib;
+			continue;
+		}
+		out[1] += kib;
+		if (kib < (TEX_CACHE_MIN_SIZE >> 10))
+			out[4] += kib;
+		else if (tex_cache_eligible(tex, 0) || tex_cache_eligible(tex, 3))
+			out[2] += kib;
+		else if (tex->last_frame != OBJ_NOT_USED && vgl_framecount - tex->last_frame <= FRAME_PURGE_FREQ + 1)
+			out[3] += kib;
+		else
+			out[6] += kib;
 	}
 }
 
