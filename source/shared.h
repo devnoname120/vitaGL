@@ -195,8 +195,8 @@ typedef struct texture {
 #endif
 #ifdef HAVE_TEX_CACHE
 	uint32_t upload_frame;
-	uint32_t upload_seq; // Upload order while in memory, stored size in bytes while file cached
-	uint64_t hash;
+	uint32_t upload_seq; // Upload order while in memory
+	uint64_t hash; // While file cached: offset in the pack file << 24 | size
 	struct texture *next;
 	struct texture *prev;
 #endif

@@ -180,11 +180,115 @@ void vgl_tex_cache_link(texture *tex) {
 	vgl_uncached_tex_tail = tex;
 }
 
-static void tex_cache_fname(char *fname, uint64_t hash, uint32_t size, GLboolean dir_only) {
-	if (dir_only)
-		sprintf(fname, "%s/%02X", vgl_file_cache_path, (unsigned)(hash & 0xFF));
-	else
-		sprintf(fname, "%s/%02X/%016llX_%X.raw", vgl_file_cache_path, (unsigned)(hash & 0xFF), hash, (unsigned)size);
+// Storage: one pack file, written at its end only, and one index file with a record per
+// stored texture ({content hash, offset << 24 | size}); the index is kept in memory in a
+// hash table. Two files however many textures there are: directory operations are slow on
+// the memory card and get slower with every file in a directory.
+#define TEX_CACHE_MAX_SIZE (16 * 1024 * 1024 - 1) // The record has 24 bits for the size
+#define TEX_CACHE_TABLE_SIZE 16384 // Power of two
+#define TEX_CACHE_PACK_LIMIT 0x30000000ull // Both files start again at 768 MiB
+typedef struct {
+	uint64_t hash;
+	uint64_t where; // offset << 24 | size; 0 = free slot
+} tex_cache_record;
+static SceUID tex_cache_pack = -1, tex_cache_index = -1;
+static uint64_t tex_cache_pack_size = 0, tex_cache_index_size = 0;
+static tex_cache_record tex_cache_table[TEX_CACHE_TABLE_SIZE];
+static uint32_t tex_cache_table_used = 0;
+static GLboolean tex_cache_unusable = GL_FALSE;
+
+static tex_cache_record *tex_cache_find(uint64_t hash, uint32_t size, GLboolean for_insert) {
+	uint32_t slot = (uint32_t)(hash ^ (hash >> 32)) & (TEX_CACHE_TABLE_SIZE - 1);
+	for (uint32_t i = 0; i < TEX_CACHE_TABLE_SIZE; i++, slot = (slot + 1) & (TEX_CACHE_TABLE_SIZE - 1)) {
+		tex_cache_record *r = &tex_cache_table[slot];
+		if (!r->where)
+			return for_insert ? r : NULL;
+		if (r->hash == hash && (uint32_t)(r->where & 0xFFFFFF) == size)
+			return r;
+	}
+	return NULL;
+}
+
+static GLboolean tex_cache_open(void) {
+	if (tex_cache_pack >= 0)
+		return GL_TRUE;
+	if (tex_cache_unusable)
+		return GL_FALSE;
+	tex_cache_unusable = GL_TRUE;
+	char pack_name[300], index_name[300];
+	sprintf(pack_name, "%s/textures.pak", vgl_file_cache_path);
+	sprintf(index_name, "%s/textures.idx", vgl_file_cache_path);
+	SceUID pack = sceIoOpen(pack_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
+	SceUID index = sceIoOpen(index_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
+	if (pack < 0 || index < 0) {
+		if (pack >= 0)
+			sceIoClose(pack);
+		if (index >= 0)
+			sceIoClose(index);
+		return GL_FALSE;
+	}
+	SceOff pack_size = sceIoLseek(pack, 0, SCE_SEEK_END);
+	SceOff index_size = sceIoLseek(index, 0, SCE_SEEK_END);
+	if (pack_size < 0 || index_size < 0 || (uint64_t)pack_size > TEX_CACHE_PACK_LIMIT || (index_size % sizeof(tex_cache_record)) ||
+		(uint64_t)index_size / sizeof(tex_cache_record) > TEX_CACHE_TABLE_SIZE * 3 / 4) {
+		// Too large or not ours: start again
+		sceIoClose(pack);
+		sceIoClose(index);
+		pack = sceIoOpen(pack_name, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_RDWR, 0777);
+		index = sceIoOpen(index_name, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_RDWR, 0777);
+		if (pack < 0 || index < 0)
+			return GL_FALSE;
+		pack_size = index_size = 0;
+	}
+	// Records whose data is fully inside the pack file (a write may have been cut short)
+	tex_cache_record chunk[256];
+	for (SceOff at = 0; at < index_size;) {
+		int got = sceIoPread(index, chunk, sizeof(chunk), at);
+		if (got <= 0)
+			break;
+		for (int i = 0; i < got / (int)sizeof(tex_cache_record); i++) {
+			uint32_t size = (uint32_t)(chunk[i].where & 0xFFFFFF);
+			if (!size || (chunk[i].where >> 24) + size > (uint64_t)pack_size)
+				continue;
+			tex_cache_record *r = tex_cache_find(chunk[i].hash, size, GL_TRUE);
+			if (r && !r->where) {
+				*r = chunk[i];
+				tex_cache_table_used++;
+			}
+		}
+		at += got;
+	}
+	tex_cache_pack = pack;
+	tex_cache_index = index;
+	tex_cache_pack_size = (uint64_t)pack_size;
+	tex_cache_index_size = (uint64_t)index_size;
+	tex_cache_unusable = GL_FALSE;
+	return GL_TRUE;
+}
+
+// Stores a block unless one with this content is stored already; where it is, or 0
+static uint64_t tex_cache_store(const void *data, uint32_t size) {
+	if (size > TEX_CACHE_MAX_SIZE || !tex_cache_open())
+		return 0;
+	uint64_t hash = XXH3_64bits(data, size);
+	tex_cache_record *r = tex_cache_find(hash, size, GL_TRUE);
+	if (!r)
+		return 0;
+	if (r->where)
+		return r->where;
+	if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size > TEX_CACHE_PACK_LIMIT)
+		return 0;
+	if (sceIoPwrite(tex_cache_pack, data, size, (SceOff)tex_cache_pack_size) != (int)size)
+		return 0;
+	tex_cache_record record = {hash, tex_cache_pack_size << 24 | size};
+	if (sceIoPwrite(tex_cache_index, &record, sizeof(record), (SceOff)tex_cache_index_size) != (int)sizeof(record))
+		return 0;
+	*r = record;
+	tex_cache_index_size += sizeof(record);
+	tex_cache_table_used++;
+	tex_cache_pack_size += size;
+	vgl_tex_cache_writes++;
+	return record.where;
 }
 
 // pass 0: never drawn since its upload; pass 1: not drawn for vgl_tex_cache_freq frames
@@ -213,33 +317,15 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	uint32_t size = vgl_malloc_usable_size(tex->data);
 	if (size < TEX_CACHE_MIN_SIZE)
 		return 0;
-	uint64_t hash = XXH3_64bits(tex->data, size);
-	char fname[320];
-	SceIoStat st;
-	tex_cache_fname(fname, hash, size, GL_FALSE);
-	if (sceIoGetstat(fname, &st) < 0 || (uint32_t)st.st_size != size) {
-		char dname[300];
-		tex_cache_fname(dname, hash, size, GL_TRUE);
-		sceIoMkdir(dname, 0777);
-		SceUID f = sceIoOpen(fname, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
-		if (f < 0) {
-			vgl_tex_cache_failures++;
-			return 0;
-		}
-		int written = sceIoWrite(f, tex->data, size);
-		sceIoClose(f);
-		if (written != (int)size) {
-			sceIoRemove(fname);
-			vgl_tex_cache_failures++;
-			return 0;
-		}
-		vgl_tex_cache_writes++;
+	uint64_t where = tex_cache_store(tex->data, size);
+	if (!where) {
+		vgl_tex_cache_failures++;
+		return 0;
 	}
 	vgl_tex_cache_unlink(tex);
 	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
 	vgl_free(tex->data);
-	tex->hash = hash;
-	tex->upload_seq = size;
+	tex->hash = where;
 	tex->last_frame = OBJ_CACHED;
 	vgl_tex_cache_evictions++;
 	vgl_tex_cache_evicted_kib += size >> 10;
@@ -265,24 +351,14 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
 GLboolean vgl_tex_cache_restore(texture *tex) {
-	uint32_t size = tex->upload_seq;
+	uint32_t size = (uint32_t)(tex->hash & 0xFFFFFF);
 	uint32_t start = sceKernelGetProcessTimeLow();
-	char fname[320];
-	tex_cache_fname(fname, tex->hash, size, GL_FALSE);
-	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
-	if (f < 0) {
-		vgl_tex_cache_failures++;
-		return GL_FALSE;
-	}
-	void *data = gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size);
+	void *data = tex_cache_pack >= 0 ? gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size) : NULL;
 	if (!data) {
-		sceIoClose(f);
 		vgl_tex_cache_failures++;
 		return GL_FALSE;
 	}
-	int got = sceIoRead(f, data, size);
-	sceIoClose(f);
-	if (got != (int)size) {
+	if (sceIoPread(tex_cache_pack, data, size, (SceOff)(tex->hash >> 24)) != (int)size) {
 		vgl_free(data);
 		vgl_tex_cache_failures++;
 		return GL_FALSE;
