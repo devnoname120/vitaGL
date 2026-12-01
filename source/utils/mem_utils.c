@@ -834,6 +834,48 @@ uint32_t vgl_grow_pool_bytes = 0; // OS memory added to the VGL_MEM_BUDGET pool 
 
 // Adds one OS memory block that can hold `size` bytes to the VGL_MEM_BUDGET pool:
 // user memory while more than vgl_grow_user_floor stays free, else CDRAM
+// Gives the grown pool's completely free extents back to the system; returns the bytes freed.
+// For an application that needs system memory itself (a large block) when vitaGL no longer
+// uses what it grew by
+uint32_t vgl_mem_shrink(void) {
+	uint32_t freed = 0;
+	tm_lock_mutex(&grow_mutex)
+	tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
+	for (int i = grow_count - 1; i >= 0; i--) {
+		uint32_t size = grow_end[i] - grow_base[i];
+		tm_block_t *b = tm_freelist[VGL_MEM_BUDGET];
+		while (b && !(b->base == grow_base[i] && b->size == size))
+			b = b->next;
+		if (!b)
+			continue;
+		if (b->prev)
+			b->prev->next = b->next;
+		else
+			tm_freelist[VGL_MEM_BUDGET] = b->next;
+		if (b->next)
+			b->next->prev = b->prev;
+		tm_free[VGL_MEM_BUDGET] -= size;
+		heap_blk_release(b);
+		void *base = (void *)grow_base[i];
+		sceGxmUnmapMemory(base);
+		SceUID blk = sceKernelFindMemBlockByAddr(base, 0);
+		if (blk >= 0)
+			sceKernelFreeMemBlock(blk);
+		for (int j = i; j < grow_count - 1; j++) {
+			grow_base[j] = grow_base[j + 1];
+			grow_end[j] = grow_end[j + 1];
+		}
+		grow_count--;
+		mempool_size[VGL_MEM_BUDGET] -= size;
+		vgl_grow_pool_bytes -= size;
+		freed += size;
+	}
+	tm_max_failed_alloc[VGL_MEM_BUDGET] = tm_free[VGL_MEM_BUDGET] + 1;
+	tm_unlock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
+	tm_unlock_mutex(&grow_mutex)
+	return freed;
+}
+
 GLboolean vgl_mem_grow(size_t size) {
 	GLboolean res = GL_FALSE;
 	tm_lock_mutex(&grow_mutex)

@@ -114,6 +114,7 @@ vglMemType vgl_mem_get_type_by_addr(void *addr);
 void vgl_mem_provide_phycont(size_t size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 GLboolean vgl_mem_grow(size_t size);
+uint32_t vgl_mem_shrink(void);
 #endif
 #endif
 
