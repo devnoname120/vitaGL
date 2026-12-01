@@ -371,6 +371,12 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
 	vgl_free(tex->data);
 	tex->data = (void *)1;
+	{
+		extern void *vgl_mem_vram_base(void);
+		void *safe_base = vgl_mem_vram_base();
+		if (safe_base)
+			sceGxmTextureSetData(&tex->gxm_tex, safe_base);
+	}
 	tex->hash = where;
 	tex->last_frame = OBJ_CACHED;
 	tex_cache_trace_event(1, tex);

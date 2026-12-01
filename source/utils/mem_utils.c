@@ -29,6 +29,7 @@ GLboolean has_cached_mem = GL_FALSE; // Flag for whether to use cached memory fo
 static void *mempool_mspace[VGL_MEM_ALL - 1] = {}; // sceClibMspace heaps
 #endif
 static void *mempool_addr[VGL_MEM_ALL] = {}; // Base addresses of heap memblocks
+void *vgl_mem_vram_base(void) { return mempool_addr[VGL_MEM_VRAM]; }
 static void *mempool_end[VGL_MEM_ALL] = {}; // Addresses of heap memblocks ends
 static size_t mempool_size[VGL_MEM_ALL] = {}; // Sizes (in bytes) of heap memblocks
 
