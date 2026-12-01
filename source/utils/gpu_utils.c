@@ -99,6 +99,12 @@ uint32_t vgl_extra_mem_bytes = 0;
 // The pools only, without the newlib heap
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_pools(size_t alignment, size_t size) {
 	void *res;
+#ifdef HAVE_CPU_DATA_IN_VRAM
+	// CPU-written GPU data (dynamic buffers, the circular vertex pool) in CDRAM first: an
+	// application that lends the RAM pool's spare memory to its own CPU heap (BioShock's guest
+	// heap) then gets main memory there instead of CDRAM, the slowest memory for the CPU
+	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+#endif
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
