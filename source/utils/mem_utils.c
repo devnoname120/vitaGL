@@ -181,6 +181,7 @@ static uint32_t tm_max_failed_alloc[VGL_MEM_ALL - 1] = {}; // Last requested all
 
 #define HEADERS_PER_CHUNK (8192) // Number of headers to alloc per chunk when headers list is exhausted
 static tm_block_t *tm_free_headers = NULL; // Available memblock headers list
+static uintptr_t tm_header_lo = 0, tm_header_hi = 0; // Bounds of the header chunks
 
 /*
  * Get a new memblock header for an allocation.
@@ -207,6 +208,10 @@ static tm_block_t *heap_blk_new(void) {
 		for (int i = 0; i < HEADERS_PER_CHUNK - 1; i++) {
 			chunk[i].next = &chunk[i + 1];
 		}
+		if (!tm_header_lo || (uintptr_t)chunk < tm_header_lo)
+			tm_header_lo = (uintptr_t)chunk;
+		if ((uintptr_t)&chunk[HEADERS_PER_CHUNK] > tm_header_hi)
+			tm_header_hi = (uintptr_t)&chunk[HEADERS_PER_CHUNK];
 		chunk[HEADERS_PER_CHUNK - 1].next = NULL;
 		tm_free_headers = &chunk[0];
 	}
@@ -1023,6 +1028,27 @@ size_t vgl_mem_get_total_space(vglMemType type) {
 		return mempool_size[type];
 	}
 }
+
+#ifdef HAVE_CUSTOM_HEAP
+// Usable size when ptr starts a used block of a custom heap pool, else 0: a texture whose
+// data points inside another allocation (a movie's chroma plane after its luma plane, an
+// overloaded pointer) is not an allocation of its own
+size_t vgl_mem_block_usable(void *ptr) {
+	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+	if (type == (vglMemType)-1 || type == VGL_MEM_EXTERNAL || ((uintptr_t)ptr & 3))
+		return 0;
+#ifdef PHYCONT_ON_DEMAND
+	if (type == VGL_MEM_PHYCONT)
+		return 0;
+#endif
+	tm_block_t *block = *(tm_block_t **)((uintptr_t)ptr - 4);
+	if ((uintptr_t)block < tm_header_lo || (uintptr_t)block + sizeof(tm_block_t) > tm_header_hi || ((uintptr_t)block & 3))
+		return 0;
+	if (block->base + 4 != (uintptr_t)ptr || !block->used)
+		return 0;
+	return block->size - MIN_FREE_BLOCK_SIZE;
+}
+#endif
 
 size_t vgl_malloc_usable_size(void *ptr) {
 	vglMemType type = vgl_mem_get_type_by_addr(ptr);

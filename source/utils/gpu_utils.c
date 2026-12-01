@@ -331,8 +331,9 @@ static GLboolean tex_cache_eligible(texture *tex, int pass) {
 	if (vgl_is_depth_texture(tex))
 		return GL_FALSE;
 #endif
-	// Memory of the application (vglOverloadTexDataPointer) is not ours to free
-	if (vgl_mem_get_type_by_addr(tex->data) == (vglMemType)-1)
+	// Memory of the application (vglOverloadTexDataPointer), or a pointer inside another
+	// allocation, is not ours to free
+	if (!vgl_mem_block_usable(tex->data))
 		return GL_FALSE;
 	return GL_TRUE;
 }
@@ -475,7 +476,7 @@ static void tex_cache_window_block(void *ctx, uintptr_t base, uint32_t size, GLb
 uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run) {
 	tex_cache_addr_count = 0;
 	for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
-		if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_malloc_usable_size(tex->data) < TEX_CACHE_MIN_SIZE)
+		if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_mem_block_usable(tex->data) < TEX_CACHE_MIN_SIZE)
 			continue;
 		if (!tex_cache_eligible(tex, 0) && !tex_cache_eligible(tex, 3) && !tex_cache_eligible(tex, 4))
 			continue;
@@ -510,10 +511,10 @@ uint32_t vgl_tex_dump(char *out, uint32_t room) {
 	uint32_t used = 0;
 	for (int i = 0; i < TEXTURES_NUM && room - used > 96; i++) {
 		texture *tex = &texture_slots[i];
-		if (tex->last_frame == OBJ_CACHED || !tex->data || vgl_mem_get_type_by_addr(tex->data) == (vglMemType)-1)
+		if (tex->last_frame == OBJ_CACHED || !tex->data || !vgl_mem_block_usable(tex->data))
 			continue;
 		int n = sceClibSnprintf(out + used, room - used, "T %08X %u %08X %u %u %u %u\n", (unsigned)((uintptr_t)tex->data - 4),
-			(unsigned)vgl_malloc_usable_size(tex->data), (unsigned)vglGetTexFormat(&tex->gxm_tex),
+			(unsigned)vgl_mem_block_usable(tex->data), (unsigned)vglGetTexFormat(&tex->gxm_tex),
 			(unsigned)sceGxmTextureGetWidth(&tex->gxm_tex), (unsigned)sceGxmTextureGetHeight(&tex->gxm_tex),
 			(unsigned)tex->last_frame, (unsigned)(tex == vgl_uncached_tex_head || tex->prev != NULL));
 		if (n <= 0)
@@ -551,9 +552,10 @@ void vgl_tex_cache_census(uint32_t out[12]) {
 			out[8]++;
 			continue;
 		}
-		if (!tex->data || vgl_mem_get_type_by_addr(tex->data) == (vglMemType)-1)
+		uint32_t usable = tex->data ? (uint32_t)vgl_mem_block_usable(tex->data) : 0;
+		if (!usable)
 			continue;
-		uint32_t kib = vgl_malloc_usable_size(tex->data) >> 10;
+		uint32_t kib = usable >> 10;
 		out[0] += kib;
 		out[7]++;
 		SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);

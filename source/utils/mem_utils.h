@@ -120,6 +120,9 @@ uint32_t vgl_mem_shrink(void);
 
 size_t vgl_malloc_usable_size(void *ptr);
 #ifdef HAVE_CUSTOM_HEAP
+size_t vgl_mem_block_usable(void *ptr);
+#endif
+#ifdef HAVE_CUSTOM_HEAP
 void vgl_mem_walk(vglMemType type, void (*block_cb)(void *ctx, uintptr_t base, uint32_t size, GLboolean used), void (*begin_run)(void *ctx), void *ctx);
 #endif
 void *vgl_malloc(size_t size, vglMemType type);
