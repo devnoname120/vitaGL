@@ -476,11 +476,12 @@ static void heap_extend(int32_t type, void *base, uint32_t size) {
 
 #ifdef HAVE_TWO_ENDED_HEAP
 static void *heap_alloc_top(int32_t type, uint32_t size, uint32_t alignment);
-// Small blocks (shader binaries, tiny buffers and textures, nothing the texture cache moves)
-// go to the top with the application's borrowed blocks: among large blocks at the bottom
-// thousands of them kept every hole small (BioShock: 3983 blocks under 4 KiB in CDRAM, the
-// largest of 2231 free holes 1.3 MiB with 16 MiB free)
-#define VGL_SMALL_BLOCK_SIZE (16 * 1024)
+// Blocks under 256 KiB (shader binaries, buffers, small textures) go to the top with the
+// application's borrowed blocks, so the bottom holds only large blocks, mostly textures the
+// texture cache can move: among large blocks thousands of small ones kept every hole small
+// (BioShock: 3983 blocks under 4 KiB in CDRAM, the largest of 2231 free holes 1.3 MiB with
+// 16 MiB free; with only those under 16 KiB moved, 100 holes, the largest 1.8 MiB)
+#define VGL_SMALL_BLOCK_SIZE (256 * 1024)
 #endif
 
 // Allocates memory from the requested heap type
