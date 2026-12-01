@@ -681,6 +681,7 @@ typedef struct {
 	GLboolean scratch;
 #endif
 	GLboolean mapped;
+	GLboolean io_cached;
 	GLenum access, usage;
 } vbo;
 

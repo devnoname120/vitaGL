@@ -80,13 +80,25 @@ static void io_drop(io_entry *e) {
 }
 
 void vgl_index_opt_invalidate(const vbo *buf) {
+	if (!buf || !buf->io_cached)
+		return;
+	((vbo *)buf)->io_cached = GL_FALSE;
 	const uint32_t h = io_hash_buf(buf) >> 20; // 12 bits
 	if (!(io_bloom[h >> 5] & (1u << (h & 31))))
 		return;
 	for (uint32_t s = 0; s < IO_SETS; s++)
-		for (uint32_t w = 0; w < IO_WAYS; w++)
+		for (uint32_t w = 0; w < IO_WAYS; w++) {
 			if (io_table[s][w].buf == buf)
 				io_drop(&io_table[s][w]);
+#ifdef HAVE_CLUSTER_CULL
+			else if (io_table[s][w].pos_vbo == buf) {
+				free(io_table[s][w].clusters);
+				io_table[s][w].clusters = NULL;
+				io_table[s][w].nclusters = 0;
+				io_table[s][w].pos_vbo = NULL;
+			}
+#endif
+		}
 }
 
 static void io_flush(void) {
@@ -316,6 +328,8 @@ static void io_clusters(io_entry *e, const uint16_t *order, uint32_t count, uint
 	e->pos_store = t->store;
 	e->pos_offset = t->offset;
 	e->pos_stride = t->stride;
+	if (t->vbo)
+		((vbo *)t->vbo)->io_cached = GL_TRUE;
 	const uint32_t hb = io_hash_buf(t->vbo) >> 20;
 	io_bloom[hb >> 5] |= 1u << (hb & 31);
 }
@@ -569,6 +583,7 @@ const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t co
 		e->store = buf->ptr;
 		e->offset = offset;
 		e->count = (uint32_t)count;
+		((vbo *)buf)->io_cached = GL_TRUE;
 		const uint32_t hb = io_hash_buf(buf) >> 20;
 		io_bloom[hb >> 5] |= 1u << (hb & 31);
 #ifdef HAVE_CLUSTER_CULL
