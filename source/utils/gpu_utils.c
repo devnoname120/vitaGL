@@ -146,6 +146,19 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 }
 
 #ifdef HAVE_TEX_CACHE
+/* No pixels, allocator calls or I/O in this hook. Consumers get a slot id and
+ * the exact (offset,size) extent that its disk-only reference enters or leaves.
+ * Absent in builds without a measurement consumer. */
+void vgl_tex_cache_trace_event(uint32_t op, uint32_t slot, uint64_t where) __attribute__((weak));
+static inline void tex_cache_trace_event(uint32_t op, texture *tex) {
+    if (vgl_tex_cache_trace_event) vgl_tex_cache_trace_event(op, (uint32_t)(tex-texture_slots), tex->hash);
+}
+uint32_t vgl_tex_cache_discards = 0;
+void vgl_tex_cache_note_discard(texture *tex) {
+    tex_cache_trace_event(3, tex);
+    vgl_tex_cache_discards++;
+}
+
 // Totals since start
 uint32_t vgl_tex_cache_short_census[12], vgl_tex_cache_shortfalls = 0, vgl_tex_cache_windows = 0;
 void vgl_tex_cache_census(uint32_t out[12]);
@@ -355,6 +368,7 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	vgl_free(tex->data);
 	tex->hash = where;
 	tex->last_frame = OBJ_CACHED;
+	tex_cache_trace_event(1, tex);
 	vgl_tex_cache_evictions++;
 	vgl_tex_cache_evicted_kib += size >> 10;
 	return size;
@@ -629,6 +643,7 @@ GLboolean vgl_tex_cache_restore(texture *tex) {
 	vgl_tex_cache_link(tex);
 	tex->hash = where;
 	tex->stored = GL_TRUE;
+	tex_cache_trace_event(2, tex);
 	vgl_tex_cache_restores++;
 	vgl_tex_cache_restored_kib += size >> 10;
 	vgl_tex_cache_restore_ms += (sceKernelGetProcessTimeLow() - start) / 1000;

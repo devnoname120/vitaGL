@@ -237,6 +237,8 @@ extern uint32_t vgl_tex_cache_freq; // Number of frames prior a texture becomes 
 struct texture;
 void vgl_tex_cache_link(struct texture *tex);
 void vgl_tex_cache_unlink(struct texture *tex);
+/* Optional observer for successful transitions to/from disk-only state (evict, restore, discard). */
+void vgl_tex_cache_note_discard(struct texture *tex);
 GLboolean vgl_tex_cache_restore(struct texture *tex);
 uint32_t vgl_tex_cache_evict(uint32_t bytes);
 void vgl_tex_cache_census(uint32_t out[12]);

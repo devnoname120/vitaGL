@@ -157,6 +157,7 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture 
 #ifdef HAVE_TEX_CACHE
 		if (tex->last_frame == OBJ_CACHED) {
 			// Nothing in memory; the stored copy stays for a texture with the same content
+			vgl_tex_cache_note_discard(tex);
 			tex->data = NULL;
 			tex->last_frame = OBJ_NOT_USED;
 			return;
