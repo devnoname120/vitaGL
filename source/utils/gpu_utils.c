@@ -524,6 +524,31 @@ uint32_t vgl_tex_dump(char *out, uint32_t room) {
 	return used;
 }
 
+// Read-only diagnostic, called from a serialized GL section. Do not open the cache,
+// touch texture pixels or restore a texture to inspect it. All fields are LE u32 on Vita.
+// Header: SWP1, version, open, pack/index bytes, index keys, rows, truncated.
+// Rows: texture slot, pack offset, bytes (whole allocation), format, w, h, mips,
+// state (1 = evicted, 2 = resident with a valid backing). Multiple slots can share an extent.
+uint32_t vgl_tex_cache_inventory(uint32_t *out, uint32_t words) {
+	if (!out || words < 8) return 0;
+	out[0] = 0x31505753u; out[1] = 1; out[2] = tex_cache_pack >= 0;
+	out[3] = (uint32_t)tex_cache_pack_size; out[4] = (uint32_t)tex_cache_index_size;
+	out[5] = tex_cache_table_used; out[6] = out[7] = 0;
+	uint32_t pos = 8;
+	for (uint32_t i = 0; i < TEXTURES_NUM; i++) {
+		texture *tex = &texture_slots[i];
+		if (tex->status != TEX_VALID || (tex->last_frame != OBJ_CACHED && !tex->stored)) continue;
+		if (words - pos < 8) { out[7] = 1; break; }
+		out[pos++] = i; out[pos++] = (uint32_t)(tex->hash >> 24);
+		out[pos++] = (uint32_t)(tex->hash & 0xFFFFFF); out[pos++] = (uint32_t)vglGetTexFormat(&tex->gxm_tex);
+		out[pos++] = (uint32_t)sceGxmTextureGetWidth(&tex->gxm_tex);
+		out[pos++] = (uint32_t)sceGxmTextureGetHeight(&tex->gxm_tex);
+		out[pos++] = tex->mip_count; out[pos++] = tex->last_frame == OBJ_CACHED ? 1 : 2;
+		out[6]++;
+	}
+	return pos;
+}
+
 // The census every 300 calls (each swap calls this), for the application's diagnostics
 uint32_t vgl_tex_cache_census_now[12];
 void vgl_tex_cache_service(void) {
