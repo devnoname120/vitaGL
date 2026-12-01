@@ -497,6 +497,26 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 // vgl_tex_cache_request to a byte count; the GL thread evicts on its next allocation or swap
 // and counts the request in vgl_tex_cache_served
 volatile uint32_t vgl_tex_cache_request = 0, vgl_tex_cache_served = 0;
+// One line per texture with data in a vitaGL pool: "T block_base usable_size gxm_format width
+// height last_frame listed" (block_base = data - 4, as in vgl_mem_walk), for the application's
+// diagnostics. Returns the bytes written
+uint32_t vgl_tex_dump(char *out, uint32_t room) {
+	uint32_t used = 0;
+	for (int i = 0; i < TEXTURES_NUM && room - used > 96; i++) {
+		texture *tex = &texture_slots[i];
+		if (tex->last_frame == OBJ_CACHED || !tex->data || vgl_mem_get_type_by_addr(tex->data) == (vglMemType)-1)
+			continue;
+		int n = sceClibSnprintf(out + used, room - used, "T %08X %u %08X %u %u %u %u\n", (unsigned)((uintptr_t)tex->data - 4),
+			(unsigned)vgl_malloc_usable_size(tex->data), (unsigned)vglGetTexFormat(&tex->gxm_tex),
+			(unsigned)sceGxmTextureGetWidth(&tex->gxm_tex), (unsigned)sceGxmTextureGetHeight(&tex->gxm_tex),
+			(unsigned)tex->last_frame, (unsigned)(tex == vgl_uncached_tex_head || tex->prev != NULL));
+		if (n <= 0)
+			break;
+		used += (uint32_t)n;
+	}
+	return used;
+}
+
 // The census every 300 calls (each swap calls this), for the application's diagnostics
 uint32_t vgl_tex_cache_census_now[12];
 void vgl_tex_cache_service(void) {
