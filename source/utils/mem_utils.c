@@ -474,8 +474,24 @@ static void heap_extend(int32_t type, void *base, uint32_t size) {
 	heap_blk_insert_free(block);
 }
 
+#ifdef HAVE_TWO_ENDED_HEAP
+static void *heap_alloc_top(int32_t type, uint32_t size, uint32_t alignment);
+// Small blocks (shader binaries, tiny buffers and textures, nothing the texture cache moves)
+// go to the top with the application's borrowed blocks: among large blocks at the bottom
+// thousands of them kept every hole small (BioShock: 3983 blocks under 4 KiB in CDRAM, the
+// largest of 2231 free holes 1.3 MiB with 16 MiB free)
+#define VGL_SMALL_BLOCK_SIZE (16 * 1024)
+#endif
+
 // Allocates memory from the requested heap type
 static void *heap_alloc(int32_t type, uint32_t size, uint32_t alignment) {
+#ifdef HAVE_TWO_ENDED_HEAP
+	if (size < VGL_SMALL_BLOCK_SIZE) {
+		void *top = heap_alloc_top(type, size, alignment);
+		if (top)
+			return top;
+	}
+#endif
 	tm_lock_mutex(&tm_mutexes[type])
 	tm_block_t *block = heap_blk_alloc(type, size + MIN_FREE_BLOCK_SIZE, alignment);
 	tm_unlock_mutex(&tm_mutexes[type])
