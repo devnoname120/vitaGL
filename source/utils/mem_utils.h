@@ -124,6 +124,9 @@ void vgl_mem_walk(vglMemType type, void (*block_cb)(void *ctx, uintptr_t base, u
 void *vgl_malloc(size_t size, vglMemType type);
 void *vgl_calloc(size_t num, size_t size, vglMemType type);
 void *vgl_memalign(size_t alignment, size_t size, vglMemType type);
+#if defined(HAVE_CUSTOM_HEAP) && defined(HAVE_TWO_ENDED_HEAP)
+void *vgl_memalign_top(size_t alignment, size_t size, vglMemType type);
+#endif
 void *vgl_realloc(void *ptr, size_t size);
 void vgl_free(void *ptr);
 

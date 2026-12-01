@@ -323,6 +323,27 @@ static void heap_blk_insert_free(tm_block_t *block) {
 static tm_block_t *heap_blk_alloc(int32_t type, uint32_t size, uint32_t alignment) {
 	tm_block_t *curblk = tm_freelist[type];
 	tm_block_t *prevblk = NULL;
+#ifdef HAVE_TWO_ENDED_HEAP
+	// The lowest block that fits: vitaGL fills its pools from the bottom while the application's
+	// borrowed blocks come from the top (vgl_memalign_top), so free memory stays in one piece
+	// between them instead of between interleaved small blocks
+	tm_block_t *lowest = NULL;
+	for (tm_block_t *b = curblk; b; b = b->next) {
+		if (lowest && b->base >= lowest->base)
+			continue;
+		uint32_t skip = VGL_ALIGN(b->base + 4, alignment) - 4 - b->base;
+		if (skip != 0) {
+			while (skip < MIN_FREE_BLOCK_SIZE)
+				skip += alignment;
+		}
+		if (skip + size <= b->size)
+			lowest = b;
+	}
+	if (!lowest)
+		return NULL;
+	curblk = lowest;
+	prevblk = lowest->prev;
+#endif
 
 	while (curblk) {
 		uint32_t skip = VGL_ALIGN(curblk->base + 4, alignment) - 4 - curblk->base;
@@ -465,6 +486,67 @@ static void *heap_alloc(int32_t type, uint32_t size, uint32_t alignment) {
 
 	return (void *)(block->base + 4);
 }
+
+#ifdef HAVE_TWO_ENDED_HEAP
+// Allocates at the top end of the highest free block that fits (see heap_blk_alloc)
+static void *heap_alloc_top(int32_t type, uint32_t size, uint32_t alignment) {
+	uint32_t total = size + MIN_FREE_BLOCK_SIZE;
+	tm_lock_mutex(&tm_mutexes[type])
+	tm_block_t *best = NULL;
+	uintptr_t best_at = 0;
+	for (tm_block_t *b = tm_freelist[type]; b; b = b->next) {
+		uintptr_t end = b->base + b->size;
+		if (b->size < total || (best && b->base <= best->base))
+			continue;
+		uintptr_t at = ((end - total + 4) & ~(uintptr_t)(alignment - 1)) - 4;
+		while (at > b->base && at - b->base < MIN_FREE_BLOCK_SIZE && at >= alignment)
+			at -= alignment;
+		if (at < b->base || (at != b->base && at - b->base < MIN_FREE_BLOCK_SIZE))
+			continue;
+		best = b;
+		best_at = at;
+	}
+	if (!best) {
+		tm_unlock_mutex(&tm_mutexes[type])
+		return NULL;
+	}
+	tm_block_t *low = NULL;
+	if (best_at != best->base) {
+		low = heap_blk_new();
+		if (!low) {
+			tm_unlock_mutex(&tm_mutexes[type])
+			return NULL;
+		}
+	}
+	if (best->prev)
+		best->prev->next = best->next;
+	else
+		tm_freelist[type] = best->next;
+	if (best->next)
+		best->next->prev = best->prev;
+	tm_free[type] -= best->size;
+	uintptr_t end = best->base + best->size;
+	if (low) {
+		low->type = best->type;
+		low->base = best->base;
+		low->size = best_at - best->base;
+	}
+	best->base = best_at;
+	best->size = end - best_at; // the few bytes above the aligned end stay with the block
+	best->used = GL_TRUE;
+	*(tm_block_t **)best->base = best;
+	*(tm_block_t **)(best->base + best->size - 4) = best;
+	best->prev = NULL;
+	best->next = tm_alloclist[type];
+	if (tm_alloclist[type])
+		tm_alloclist[type]->prev = best;
+	tm_alloclist[type] = best;
+	if (low)
+		heap_blk_insert_free(low);
+	tm_unlock_mutex(&tm_mutexes[type])
+	return (void *)(best->base + 4);
+}
+#endif
 
 // Attempt to extend an allocated block with nearby unused blocks
 static GLboolean heap_blk_try_extend(vglMemType type, tm_block_t *block, uint32_t new_size) {
@@ -985,6 +1067,15 @@ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
 #endif
 	return NULL;
 }
+
+#if defined(HAVE_CUSTOM_HEAP) && defined(HAVE_TWO_ENDED_HEAP)
+// For memory the application borrows from a pool for a long time: from the top of the pool
+void *vgl_memalign_top(size_t alignment, size_t size, vglMemType type) {
+	if (type >= VGL_MEM_ALL - 1 || type == VGL_MEM_EXTERNAL)
+		return NULL;
+	return heap_alloc_top(type, size, alignment);
+}
+#endif
 
 void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
 	if (type == VGL_MEM_EXTERNAL)
