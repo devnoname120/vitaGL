@@ -210,6 +210,8 @@ void vgl_tex_cache_link(texture *tex) {
 #define TEX_CACHE_MAX_SIZE (16 * 1024 * 1024 - 1) // The record has 24 bits for the size
 #define TEX_CACHE_TABLE_SIZE 16384 // Power of two
 #define TEX_CACHE_PACK_LIMIT 0x30000000ull // Both files start again at 768 MiB
+#define TEX_CACHE_MIN_PACK_HEADROOM (192ull * 1024 * 1024)
+#define TEX_CACHE_MIN_SLOT_HEADROOM 3072u
 typedef struct {
 	uint64_t hash;
 	uint64_t where; // offset << 24 | size; 0 = free slot
@@ -253,9 +255,11 @@ static GLboolean tex_cache_open(void) {
 	}
 	SceOff pack_size = sceIoLseek(pack, 0, SCE_SEEK_END);
 	SceOff index_size = sceIoLseek(index, 0, SCE_SEEK_END);
-	if (pack_size < 0 || index_size < 0 || (uint64_t)pack_size > TEX_CACHE_PACK_LIMIT || (index_size % sizeof(tex_cache_record)) ||
-		(uint64_t)index_size / sizeof(tex_cache_record) > TEX_CACHE_TABLE_SIZE * 3 / 4) {
-		// Too large or not ours: start again
+	if (pack_size < 0 || index_size < 0 ||
+		(uint64_t)pack_size + TEX_CACHE_MIN_PACK_HEADROOM > TEX_CACHE_PACK_LIMIT ||
+		(index_size % sizeof(tex_cache_record)) ||
+		(uint64_t)index_size / sizeof(tex_cache_record) + TEX_CACHE_MIN_SLOT_HEADROOM > TEX_CACHE_TABLE_SIZE * 3 / 4) {
+		// Nearly full, too large, or not ours: start again so this session cannot wedge mid-load
 		sceIoClose(pack);
 		sceIoClose(index);
 		pack = sceIoOpen(pack_name, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_RDWR, 0777);
