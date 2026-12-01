@@ -1003,7 +1003,8 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
 #endif	
 
 #ifdef HAVE_TEX_CACHE
-	restore_tex_cache(tex);
+	if (tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+		return;
 	tex_cache_modified(tex)
 #endif
 
@@ -1031,6 +1032,8 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
 #endif
 	// Calculating start address of requested texture modification
 	uint8_t *ptr = (uint8_t *)tex->data;
+	if ((uintptr_t)ptr <= 1u)
+		return;
 	uint8_t data_bpp = 0;
 	GLboolean fast_store = GL_FALSE;
 
@@ -2741,7 +2744,8 @@ void *vglGetTexDataPointer(GLenum target) {
 	case GL_TEXTURE_1D:
 #endif
 #ifdef HAVE_TEX_CACHE
-		restore_tex_cache(tex)
+		if (tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+			return NULL;
 		tex_cache_modified(tex)
 #endif
 		return tex->data;

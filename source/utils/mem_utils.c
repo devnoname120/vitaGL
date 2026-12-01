@@ -844,6 +844,8 @@ uint32_t vgl_grow_pool_bytes = 0; // OS memory added to the VGL_MEM_BUDGET pool 
 // uses what it grew by
 uint32_t vgl_mem_shrink(void) {
 	uint32_t freed = 0;
+	if (grow_count > 0 && gxm_context)
+		sceGxmFinish(gxm_context);
 	tm_lock_mutex(&grow_mutex)
 	tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
 	for (int i = grow_count - 1; i >= 0; i--) {

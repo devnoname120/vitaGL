@@ -370,6 +370,7 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	vgl_tex_cache_unlink(tex);
 	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
 	vgl_free(tex->data);
+	tex->data = (void *)1;
 	tex->hash = where;
 	tex->last_frame = OBJ_CACHED;
 	tex_cache_trace_event(1, tex);
@@ -1343,9 +1344,8 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
 
 void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
 #ifdef HAVE_TEX_CACHE
-	if (mip_level) {
-		restore_tex_cache(tex)
-	}
+	if (mip_level && tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+		return;
 #endif
 	// If there's already a texture in passed texture object we first dealloc it
 	if (tex->status == TEX_VALID && !mip_level)
@@ -1388,6 +1388,8 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 			if (!texture_data) {
 				// Reallocation in the same mspace failed, try manually.
 				texture_data = gpu_alloc_mapped_for_gpu(tex_size);
+				if (!texture_data)
+					return;
 				const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
 				vgl_memcpy(texture_data, tex->data, old_data_size);
 				gpu_free_texture_data(tex);
@@ -1493,7 +1495,8 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 
 void gpu_alloc_mipmaps(int level, texture *tex) {
 #ifdef HAVE_TEX_CACHE
-	restore_tex_cache(tex)
+	if (tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+		return;
 #endif
 #ifdef HAVE_DEPTH_TEXTURES
 	if (vgl_is_depth_texture(tex)) { SET_GL_ERROR(GL_INVALID_OPERATION) }
@@ -1547,6 +1550,8 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
 		if (count <= 0 && !texture_data) {
 			// Reallocation in the same mspace failed, try manually.
 			texture_data = gpu_alloc_mapped_for_gpu(size);
+			if (!texture_data)
+				return;
 			vgl_memcpy(texture_data, tex->data, VGL_ALIGN(orig_w, 8) * orig_h * bpp);
 			gpu_free_texture_data(tex);
 		}
