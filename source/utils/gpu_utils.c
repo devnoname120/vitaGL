@@ -497,7 +497,12 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 // vgl_tex_cache_request to a byte count; the GL thread evicts on its next allocation or swap
 // and counts the request in vgl_tex_cache_served
 volatile uint32_t vgl_tex_cache_request = 0, vgl_tex_cache_served = 0;
+// The census every 300 calls (each swap calls this), for the application's diagnostics
+uint32_t vgl_tex_cache_census_now[12];
 void vgl_tex_cache_service(void) {
+	static uint32_t calls;
+	if (++calls % 300 == 0)
+		vgl_tex_cache_census(vgl_tex_cache_census_now);
 	uint32_t bytes = vgl_tex_cache_request;
 	if (bytes) {
 		vgl_tex_cache_evict(bytes);
