@@ -245,6 +245,7 @@ void vgl_tex_cache_unlink(struct texture *tex);
 void vgl_tex_cache_note_discard(struct texture *tex);
 GLboolean vgl_tex_cache_restore(struct texture *tex);
 uint32_t vgl_tex_cache_evict(uint32_t bytes);
+uint32_t vgl_tex_cache_evict_grown(void);
 void vgl_tex_cache_census(uint32_t out[12]);
 uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run);
 void vgl_tex_cache_service(void);
@@ -1427,6 +1428,18 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
 	case GL_COLOR_ATTACHMENT0:
 		vglGetTexSizes(&tex->gxm_tex, &fb->width, &fb->height);
 		fb->stride = VGL_ALIGN(fb->width, 8) * tex_format_to_bytespp(fmt);
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+		if (tex_id != 0 && tex->data && vgl_mem_get_type_by_addr(tex->data) == VGL_MEM_BUDGET) {
+			size_t tex_bytes = vgl_malloc_usable_size(tex->data);
+			void *reloc = tex_bytes ? gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, tex_bytes) : NULL;
+			if (reloc) {
+				vgl_fast_memcpy(reloc, tex->data, tex_bytes);
+				vgl_free(tex->data);
+				tex->data = reloc;
+				sceGxmTextureSetData(&tex->gxm_tex, reloc);
+			}
+		}
+#endif
 		fb->data = vglGetTexData(&tex->gxm_tex);
 		fb->format = tex->format;
 

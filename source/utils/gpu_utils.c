@@ -96,7 +96,7 @@ void dxt_compress(uint8_t *dst, uint8_t *src, int w, int h, int isdxt5) {
 uint32_t vgl_extra_mem_allocs = 0;
 uint32_t vgl_extra_mem_bytes = 0;
 
-// The pools only, without the newlib heap
+// The pools only, without the newlib heap (VGL_MEM_BUDGET is reserved for evictable 2D textures)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_pools(size_t alignment, size_t size) {
 	void *res;
 #ifdef HAVE_CPU_DATA_IN_VRAM
@@ -107,12 +107,19 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 #endif
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
-	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
 	return res;
 }
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_pools(size_t alignment, size_t size) {
+	void *res;
+	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+	return res;
+}
+
+static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_tex_pools(size_t alignment, size_t size) {
 	void *res;
 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
@@ -289,6 +296,16 @@ static inline uint8_t *proxy_slot_ptr(uint16_t slot) {
 	return proxy_slabs[slot / PROXY_SLAB_SLOTS] + (uint32_t)(slot % PROXY_SLAB_SLOTS) * PROXY_SLOT_BYTES;
 }
 
+static uint8_t *proxy_alloc_slab(void) {
+	/* Allocate permanent 64 KiB proxy slabs from the pre-mapped newlib C heap
+	 * (VGL_MEM_EXTERNAL) or VRAM, never VGL_MEM_BUDGET (gl_grown) so grown
+	 * extents can always shrink 100% back to OS USER_RW. */
+	uint8_t *slab = (uint8_t *)vgl_memalign(4096, PROXY_SLAB_SLOTS * PROXY_SLOT_BYTES, VGL_MEM_EXTERNAL);
+	if (!slab)
+		slab = (uint8_t *)vgl_memalign(4096, PROXY_SLAB_SLOTS * PROXY_SLOT_BYTES, VGL_MEM_VRAM);
+	return slab;
+}
+
 static uint16_t proxy_alloc_slot(void) {
 	for (uint32_t w = 0; w < PROXY_MAX_SLOTS / 32u; w++) {
 		uint32_t inv = ~proxy_bitmap[w];
@@ -298,8 +315,8 @@ static uint16_t proxy_alloc_slot(void) {
 		uint32_t slot = w * 32u + bit;
 		uint32_t slab_idx = slot / PROXY_SLAB_SLOTS;
 		if (!proxy_slabs[slab_idx]) {
-			/* Non-evicting pool allocation only: never recurse into vgl_tex_cache_evict. */
-			proxy_slabs[slab_idx] = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu_pools(4096, PROXY_SLAB_SLOTS * PROXY_SLOT_BYTES);
+			/* Non-evicting allocation only: never recurse into vgl_tex_cache_evict. */
+			proxy_slabs[slab_idx] = proxy_alloc_slab();
 			if (!proxy_slabs[slab_idx])
 				return 0xFFFFu;
 		}
@@ -546,7 +563,7 @@ static void vgl_tex_async_commit(void) {
 			continue;
 		}
 		uint32_t start = sceKernelGetProcessTimeLow();
-		void *data = gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, item.size);
+		void *data = gpu_alloc_mapped_aligned_for_evictable_tex(MEM_ALIGNMENT, item.size);
 		if (!data) {
 			free(item.buf);
 			tex->async_state = 1; /* Retry on a later frame */
@@ -598,7 +615,7 @@ static GLboolean tex_cache_open(void) {
 	sprintf(index_name, "%s/textures_v2.idx", vgl_file_cache_path);
 	tex_async_load_config();
 	if (vgl_tex_async_mode && !proxy_slabs[0])
-		proxy_slabs[0] = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu_pools(4096, PROXY_SLAB_SLOTS * PROXY_SLOT_BYTES);
+		proxy_slabs[0] = proxy_alloc_slab();
 	SceUID pack = sceIoOpen(pack_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
 	SceUID index = sceIoOpen(index_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
 	if (pack < 0 || index < 0) {
@@ -799,6 +816,24 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 		vgl_tex_cache_short_census[10] = freed >> 10;
 		vgl_tex_cache_shortfalls++;
 	}
+	return freed;
+}
+
+uint32_t vgl_tex_cache_evict_grown(void) {
+	uint32_t freed = 0;
+	uint32_t start = sceKernelGetProcessTimeLow();
+	int first_pass = tex_cache_idle ? 4 : 0;
+	for (int pass = first_pass; pass < TEX_CACHE_PASSES; pass++) {
+		texture *tex = vgl_uncached_tex_head;
+		while (tex) {
+			texture *next = tex->next;
+			if (tex->data && vgl_mem_get_type_by_addr(tex->data) == VGL_MEM_BUDGET && tex_cache_eligible(tex, pass))
+				freed += tex_cache_evict_one(tex);
+			tex = next;
+		}
+	}
+	if (freed)
+		vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
 	return freed;
 }
 
@@ -1026,7 +1061,7 @@ GLboolean vgl_tex_cache_restore(texture *tex) {
 	vgl_tex_async_cancel(tex);
 	uint32_t size = (uint32_t)(tex->hash & 0xFFFFFF);
 	uint32_t start = sceKernelGetProcessTimeLow();
-	void *data = tex_cache_pack >= 0 ? gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size) : NULL;
+	void *data = tex_cache_pack >= 0 ? gpu_alloc_mapped_aligned_for_evictable_tex(MEM_ALIGNMENT, size) : NULL;
 	if (!data) {
 		vgl_tex_cache_failures++;
 		return GL_FALSE;
@@ -1201,15 +1236,6 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 		}
 	}
 #endif
-#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	// Still full: more memory from the system, before the newlib heap
-	if (vgl_mem_grow(size + alignment)) {
-		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
-		if (res) {
-			return res;
-		}
-	}
-#endif
 	res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
 #else
 	void *res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
@@ -1267,15 +1293,6 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 		}
 	}
 #endif
-#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	// Still full: more memory from the system, before the newlib heap
-	if (vgl_mem_grow(size + alignment)) {
-		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
-		if (res) {
-			return res;
-		}
-	}
-#endif
 	res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
 #else
 	void *res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
@@ -1306,6 +1323,44 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 #endif
 
 	return res;
+}
+
+void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) {
+#if defined(HAVE_TEX_CACHE) && defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (size < TEX_CACHE_MIN_SIZE)
+		return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
+	vgl_tex_cache_service();
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+	void *res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+	if (res)
+		return res;
+	if (gc_has_pending()) {
+		vgl_gc_before_extra_mem_runs++;
+		sceGxmFinish(gxm_context);
+		for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+			gc_run_cycle();
+			res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+			if (res) {
+				vgl_gc_before_extra_mem_hits++;
+				return res;
+			}
+		}
+	}
+	for (int round = 0; round < 4; round++) {
+		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
+			break;
+		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+		if (res)
+			return res;
+	}
+	if (vgl_mem_grow(size + alignment)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
+#endif
+#endif
+	return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
 }
 
 void *gpu_vertex_usse_alloc_mapped(size_t size, unsigned int *usse_offset) {
@@ -1444,7 +1499,8 @@ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const
 	// Allocating texture data buffer
 	const int aligned_w = VGL_ALIGN(w, 8);
 	const int tex_size = aligned_w * h * bpp;
-	void *texture_data = gpu_alloc_mapped_for_gpu(tex_size);
+	GLboolean can_grow = (data != NULL && (format & 0x9F000000U) != SCE_GXM_TEXTURE_BASE_FORMAT_P8);
+	void *texture_data = can_grow ? gpu_alloc_mapped_for_evictable_tex(tex_size) : gpu_alloc_mapped_for_gpu(tex_size);
 
 	if (texture_data) {
 		// Initializing texture data buffer
@@ -1782,7 +1838,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 			texture_data = vgl_realloc(tex->data, tex_size);
 			if (!texture_data) {
 				// Reallocation in the same mspace failed, try manually.
-				texture_data = gpu_alloc_mapped_for_gpu(tex_size);
+				texture_data = gpu_alloc_mapped_for_evictable_tex(tex_size);
 				if (!texture_data)
 					return;
 				const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
@@ -1797,7 +1853,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 		mip_count = mip_level;
 		tex_width = w;
 		tex_height = h;
-		texture_data = gpu_alloc_mapped_for_gpu(tex_size);
+		texture_data = gpu_alloc_mapped_for_evictable_tex(tex_size);
 	}
 
 	// Initializing texture data buffer
@@ -1944,7 +2000,7 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
 		void *texture_data = count <= 0 ? vgl_realloc(tex->data, size) : tex->data;
 		if (count <= 0 && !texture_data) {
 			// Reallocation in the same mspace failed, try manually.
-			texture_data = gpu_alloc_mapped_for_gpu(size);
+			texture_data = gpu_alloc_mapped_for_evictable_tex(size);
 			if (!texture_data)
 				return;
 			vgl_memcpy(texture_data, tex->data, VGL_ALIGN(orig_w, 8) * orig_h * bpp);

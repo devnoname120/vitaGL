@@ -37,10 +37,14 @@ extern uint32_t vgl_framecount; // Current frame number since application starte
 // Alloc a generic memblock into sceGxm mapped memory with alignment
 void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size);
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
+void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size);
 
 // Alloc a generic memblock into sceGxm mapped memory
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_for_gpu(size_t size) {
 	return gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size);
+}
+static inline __attribute__((always_inline)) void *gpu_alloc_mapped_for_evictable_tex(size_t size) {
+	return gpu_alloc_mapped_aligned_for_evictable_tex(MEM_ALIGNMENT, size);
 }
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_for_cpu(size_t size) {
 	return gpu_alloc_mapped_aligned_for_cpu(MEM_ALIGNMENT, size);

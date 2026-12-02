@@ -949,7 +949,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
 
 #ifndef TEXTURES_SPEEDHACK
 static GLboolean relocate_texture_for_subimage(texture *tex, uint32_t size) {
-	void *texture_data = gpu_alloc_mapped_for_gpu(size);
+	void *texture_data = gpu_alloc_mapped_for_evictable_tex(size);
 	if (!texture_data) {
 		// Exhausted recovery has synchronized GXM, so the valid storage can be updated in place.
 		tex->last_frame = OBJ_NOT_USED;
