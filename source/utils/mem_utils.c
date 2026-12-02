@@ -230,7 +230,7 @@ static tm_block_t *heap_blk_new(void) {
 // grows by OS memory blocks ("extents") when every pool is full, so memory the
 // application left free in the system is reachable before the newlib heap.
 // Blocks never merge across two extents: each has its own bounds.
-#define VGL_GROW_MAX_EXTENTS 96
+#define VGL_GROW_MAX_EXTENTS 64
 #define VGL_GROW_STEP (2 * 1024 * 1024)
 #define VGL_GROW_MAX_EXTENTS_OR_0 VGL_GROW_MAX_EXTENTS
 static uintptr_t grow_base[VGL_GROW_MAX_EXTENTS], grow_end[VGL_GROW_MAX_EXTENTS];
@@ -899,11 +899,6 @@ GLboolean vgl_mem_grow(size_t size) {
 				blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
 			if (blk < 0 && info.size_user > 0 && (uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
 				blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
-			if (blk < 0 && size + 64 * 1024 <= 512 * 1024 && info.size_user > 0 && (uint32_t)info.size_user >= 512 * 1024 + vgl_grow_user_floor) {
-				blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 512 * 1024, NULL);
-				if (blk >= 0)
-					block_size = 512 * 1024;
-			}
 		}
 		void *base = NULL;
 		if (blk >= 0 && (sceKernelGetMemBlockBase(blk, &base) < 0 || !base || sceGxmMapMemory(base, block_size, SCE_GXM_MEMORY_ATTRIB_RW) < 0)) {
