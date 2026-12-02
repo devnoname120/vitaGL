@@ -1646,7 +1646,7 @@ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count) {
 		restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-		tex->last_frame = vgl_framecount;
+		vgl_mark_tex_used(tex);
 #endif
 		sampler *smp = samplers[i];
 		if (smp) {
@@ -1777,7 +1777,7 @@ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 		restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-		tex->last_frame = vgl_framecount;
+		vgl_mark_tex_used(tex);
 #endif
 		sampler *smp = samplers[i];
 		if (smp) {
@@ -2010,7 +2010,7 @@ void _glDrawElements_FixedFunctionIMPL(uint16_t *idx_buf, GLsizei count, uint32_
 		restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-		tex->last_frame = vgl_framecount;
+		vgl_mark_tex_used(tex);
 #endif
 		sampler *smp = samplers[i];
 		if (smp) {
@@ -3076,7 +3076,7 @@ void glEnd(void) {
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[i];
 			if (smp) {
@@ -3108,7 +3108,7 @@ void glEnd(void) {
 		restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-		tex->last_frame = vgl_framecount;
+		vgl_mark_tex_used(tex);
 #endif
 		sampler *smp = samplers[0];
 		if (smp) {

@@ -1163,7 +1163,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[(int)p->frag_texunits[i]->sampler_index];
 			if (smp) {
@@ -1213,7 +1213,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[(int)p->vert_texunits[i]->sampler_index];
 			if (smp) {
@@ -1426,7 +1426,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[(int)p->frag_texunits[i]->sampler_index];
 			if (smp) {
@@ -1476,7 +1476,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[(int)p->vert_texunits[i]->sampler_index];
 			if (smp) {
@@ -1725,7 +1725,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[(int)p->frag_texunits[i]->sampler_index];
 			if (smp) {
@@ -1775,7 +1775,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			sampler *smp = samplers[(int)p->vert_texunits[i]->sampler_index];
 			if (smp) {
@@ -2110,7 +2110,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
 			restore_tex_cache(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			tex->last_frame = vgl_framecount;
+			vgl_mark_tex_used(tex);
 #endif
 			vgl_bind_frag_tex(gxm_context, i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE

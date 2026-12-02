@@ -271,8 +271,14 @@ void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, struct texture *
 		else \
 			sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex); \
 	} while (0)
+#define vgl_mark_tex_used(tex) \
+	do { \
+		if (!(tex)->async_state) \
+			(tex)->last_frame = vgl_framecount; \
+	} while (0)
 #else
 #define vgl_bind_frag_tex(ctx, unit, tex) sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex)
+#define vgl_mark_tex_used(tex) (tex)->last_frame = vgl_framecount
 #endif
 
 // Internal constants set in bootup phase

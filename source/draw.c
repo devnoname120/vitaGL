@@ -613,7 +613,7 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
 			restore_tex_cache((&texture_slots[tex_unit->tex_id[0]]));
 #endif
 #ifndef TEXTURES_SPEEDHACK
-			texture_slots[tex_unit->tex_id[0]].last_frame = vgl_framecount;
+			vgl_mark_tex_used((&texture_slots[tex_unit->tex_id[0]]));
 #endif
 			vgl_bind_frag_tex(gxm_context, 0, &texture_slots[tex_unit->tex_id[0]]);
 			sceGxmSetVertexStream(gxm_context, 1, texture_object);

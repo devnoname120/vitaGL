@@ -344,27 +344,18 @@ static GLboolean tex_commit_proxy(texture *tex, const uint32_t *tmp, uint32_t di
 	if (slot == 0xFFFFu)
 		return GL_FALSE;
 	uint32_t *dst = (uint32_t *)proxy_slot_ptr(slot);
-	if (dim == 16u) {
-		vgl_fast_memcpy(dst, tmp, 16u * 16u * 4u);
-		if (sceGxmTextureInitLinear(&tex->proxy_gxm_tex, dst, proxy_fmt, 16u, 16u, 1u) < 0) {
-			proxy_free_slot(slot);
-			return GL_FALSE;
-		}
-	} else {
-		uint32_t swiz4[16];
-		for (uint32_t y = 0; y < 4u; y++)
-			for (uint32_t x = 0; x < 4u; x++)
-				swiz4[vgl_gxm_morton(x, y, 4u, 4u)] = tmp[y * 4u + x];
-		vgl_fast_memcpy(dst, swiz4, 16u * 4u);
-		if (sceGxmTextureInitSwizzled(&tex->proxy_gxm_tex, dst, proxy_fmt, 4u, 4u, 1u) < 0) {
-			proxy_free_slot(slot);
-			return GL_FALSE;
-		}
+	uint32_t swiz[16 * 16];
+	for (uint32_t y = 0; y < dim; y++)
+		for (uint32_t x = 0; x < dim; x++)
+			swiz[vgl_gxm_morton(x, y, dim, dim)] = tmp[y * dim + x];
+	vgl_fast_memcpy(dst, swiz, dim * dim * 4u);
+	if (sceGxmTextureInitSwizzled(&tex->proxy_gxm_tex, dst, proxy_fmt, dim, dim, 1u) < 0) {
+		proxy_free_slot(slot);
+		return GL_FALSE;
 	}
-	vglSetTexMinFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
-	vglSetTexMagFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
-	vglSetTexMipFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
-	vglSetTexMipmapCount(&tex->proxy_gxm_tex, 0);
+	sceGxmTextureSetMinFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+	sceGxmTextureSetMagFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+	sceGxmTextureSetMipFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
 	tex->proxy_slot = slot;
 	return GL_TRUE;
 }
@@ -533,8 +524,8 @@ void vgl_tex_async_cancel(texture *tex) {
 }
 
 void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, texture *tex) {
-	vglSetTexUMode(&tex->proxy_gxm_tex, sceGxmTextureGetUAddrMode(&tex->gxm_tex));
-	vglSetTexVMode(&tex->proxy_gxm_tex, sceGxmTextureGetVAddrMode(&tex->gxm_tex));
+	sceGxmTextureSetUAddrMode(&tex->proxy_gxm_tex, sceGxmTextureGetUAddrMode(&tex->gxm_tex));
+	sceGxmTextureSetVAddrMode(&tex->proxy_gxm_tex, sceGxmTextureGetVAddrMode(&tex->gxm_tex));
 	sceGxmSetFragmentTexture(ctx, unit, &tex->proxy_gxm_tex);
 }
 
