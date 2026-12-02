@@ -277,6 +277,7 @@ static volatile uint32_t async_ready_head = 0, async_ready_tail = 0;
 static SceUID async_sema = -1, async_thread = -1, async_pack_fd = -1;
 
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
+static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size);
 
 static void tex_async_load_config(void) {
 	if (tex_async_mode_loaded)
@@ -511,6 +512,8 @@ static void tex_async_ensure_worker(void) {
 void vgl_tex_async_request(texture *tex) {
 	if (tex->async_state != 1)
 		return;
+	if (tex->upload_frame && vgl_framecount >= tex->upload_frame && vgl_framecount - tex->upload_frame < 90u)
+		return;
 	tex_async_ensure_worker();
 	if (async_thread < 0) {
 		vgl_tex_cache_restore(tex);
@@ -563,9 +566,10 @@ static void vgl_tex_async_commit(void) {
 			continue;
 		}
 		uint32_t start = sceKernelGetProcessTimeLow();
-		void *data = gpu_alloc_mapped_aligned_for_evictable_tex(MEM_ALIGNMENT, item.size);
+		void *data = gpu_alloc_mapped_aligned_for_async_tex(MEM_ALIGNMENT, item.size);
 		if (!data) {
 			free(item.buf);
+			tex->upload_frame = vgl_framecount ? vgl_framecount : 1u; /* 90-frame cooldown */
 			tex->async_state = 1; /* Retry on a later frame */
 			vgl_tex_cache_failures++;
 			break;
@@ -782,6 +786,7 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	}
 	tex->hash = where;
 	tex->last_frame = OBJ_CACHED;
+	tex->upload_frame = 0;
 	__atomic_add_fetch(&tex->async_gen, 1u, __ATOMIC_ACQ_REL);
 	if (has_proxy) {
 		tex->async_state = 1;
@@ -1251,6 +1256,10 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 #endif
 
 	// Attempt to force garbage collector in order to try to free some mem in an unsafe way
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+	if (!gc_has_pending())
+		return NULL;
+#endif
 #ifdef LOG_ERRORS
 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_cpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
 #endif
@@ -1308,6 +1317,10 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 #endif
 
 	// Attempt to force garbage collector in order to try to free some mem in an unsafe way
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+	if (!gc_has_pending())
+		return NULL;
+#endif
 #ifdef LOG_ERRORS
 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_gpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
 #endif
@@ -1323,6 +1336,53 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 #endif
 
 	return res;
+}
+
+static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size) {
+#if defined(HAVE_TEX_CACHE) && defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	void *res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+	if (res)
+		return res;
+#ifdef HAVE_GC_BEFORE_EXTRA_MEM
+	if (gc_has_pending()) {
+		vgl_gc_before_extra_mem_runs++;
+		sceGxmFinish(gxm_context);
+		for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+			gc_run_cycle();
+			res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+			if (res) {
+				vgl_gc_before_extra_mem_hits++;
+				return res;
+			}
+		}
+	}
+	for (int round = 0; round < 4; round++) {
+		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
+			break;
+		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+		if (res)
+			return res;
+	}
+	/* Scattered holes: evict the cheapest contiguous window in GPU pools. */
+	static const vglMemType win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
+	for (int w = 0; w < 3; w++) {
+		uint32_t cost = vgl_tex_cache_make_room(win_types[w], size, GL_TRUE);
+		if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(win_types[w], size, GL_FALSE) != UINT32_MAX)) {
+			res = vgl_memalign(alignment, size, win_types[w]);
+			if (res)
+				return res;
+		}
+	}
+	if (vgl_mem_grow(size + alignment)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
+#endif
+	return NULL;
+#else
+	return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
+#endif
 }
 
 void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) {

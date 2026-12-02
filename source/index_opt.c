@@ -342,42 +342,62 @@ static void io_cull(const io_entry *e, const vgl_io_transform *t) {
 	if (!e->clusters || t->vbo != e->pos_vbo || t->store != e->pos_store || t->offset != e->pos_offset || t->stride != e->pos_stride)
 		return;
 	const float *m = t->mvp;
-	float r[4][4];
-	for (int i = 0; i < 4; i++)
-		for (int j = 0; j < 4; j++)
-			r[i][j] = io_row(m, i, j);
-	float pl[4][4];
-	for (int j = 0; j < 4; j++) {
-		pl[0][j] = r[3][j] + r[0][j];
-		pl[1][j] = r[3][j] - r[0][j];
-		pl[2][j] = r[3][j] + r[1][j];
-		pl[3][j] = r[3][j] - r[1][j];
-	}
-	float pn[4];
-	for (int k = 0; k < 4; k++) {
-		pn[k] = sqrtf(pl[k][0] * pl[k][0] + pl[k][1] * pl[k][1] + pl[k][2] * pl[k][2]);
-		if (!(pn[k] > 0))
-			return;
-	}
-	// Eye: the object-space point with clip x = y = w = 0 (null vector of rows 0, 1, 3)
-	float ev[4];
-	{
-		const float *a = r[0], *b = r[1], *c = r[3];
-		for (int i = 0; i < 4; i++) {
-			int col[3], n = 0;
+	static uint32_t cache_frame = 0xFFFFFFFFu;
+	static float cache_mvp[16];
+	static float cache_r[4][4], cache_pl[4][4], cache_pn[4], cache_eye[3];
+	static int cache_valid_planes = 0, cache_has_eye = 0;
+	if (cache_frame != vgl_framecount || memcmp(cache_mvp, m, sizeof(cache_mvp)) != 0) {
+		cache_frame = vgl_framecount;
+		memcpy(cache_mvp, m, sizeof(cache_mvp));
+		for (int i = 0; i < 4; i++)
 			for (int j = 0; j < 4; j++)
-				if (j != i)
-					col[n++] = j;
-			const int x = col[0], y = col[1], z = col[2];
-			const float d = a[x] * (b[y] * c[z] - b[z] * c[y]) - a[y] * (b[x] * c[z] - b[z] * c[x]) + a[z] * (b[x] * c[y] - b[y] * c[x]);
-			ev[i] = (i & 1) ? -d : d;
+				cache_r[i][j] = io_row(m, i, j);
+		for (int j = 0; j < 4; j++) {
+			cache_pl[0][j] = cache_r[3][j] + cache_r[0][j];
+			cache_pl[1][j] = cache_r[3][j] - cache_r[0][j];
+			cache_pl[2][j] = cache_r[3][j] + cache_r[1][j];
+			cache_pl[3][j] = cache_r[3][j] - cache_r[1][j];
+		}
+		cache_valid_planes = 1;
+		for (int k = 0; k < 4; k++) {
+			cache_pn[k] = sqrtf(cache_pl[k][0] * cache_pl[k][0] + cache_pl[k][1] * cache_pl[k][1] + cache_pl[k][2] * cache_pl[k][2]);
+			if (!(cache_pn[k] > 0.0f)) {
+				cache_valid_planes = 0;
+				break;
+			}
+		}
+		cache_has_eye = 0;
+		if (cache_valid_planes) {
+			// Eye: the object-space point with clip x = y = w = 0 (null vector of rows 0, 1, 3)
+			float ev[4];
+			const float *a = cache_r[0], *b = cache_r[1], *c = cache_r[3];
+			for (int i = 0; i < 4; i++) {
+				int col[3], n = 0;
+				for (int j = 0; j < 4; j++)
+					if (j != i)
+						col[n++] = j;
+				const int x = col[0], y = col[1], z = col[2];
+				const float d = a[x] * (b[y] * c[z] - b[z] * c[y]) - a[y] * (b[x] * c[z] - b[z] * c[x]) + a[z] * (b[x] * c[y] - b[y] * c[x]);
+				ev[i] = (i & 1) ? -d : d;
+			}
+			if (fabsf(ev[3]) > 1e-12f) {
+				const float inv_w = 1.0f / ev[3];
+				cache_eye[0] = ev[0] * inv_w;
+				cache_eye[1] = ev[1] * inv_w;
+				cache_eye[2] = ev[2] * inv_w;
+				cache_has_eye = 1;
+			}
 		}
 	}
-	int cone = cull_face_state && (gl_cull_mode == GL_BACK || gl_cull_mode == GL_FRONT) && fabsf(ev[3]) > 1e-12f;
-	float eye[3] = {0, 0, 0}, sigma = 0;
+	if (!cache_valid_planes)
+		return;
+	const float (*r)[4] = cache_r;
+	const float (*pl)[4] = cache_pl;
+	const float *pn = cache_pn;
+	int cone = cull_face_state && (gl_cull_mode == GL_BACK || gl_cull_mode == GL_FRONT) && cache_has_eye;
+	const float *eye = cache_eye;
+	float sigma = 0.0f;
 	if (cone) {
-		for (int a = 0; a < 3; a++)
-			eye[a] = ev[a] / ev[3];
 		// Screen winding of a test triangle around the first cluster against its object-space facing
 		const float *c0 = e->clusters[0].c, s = e->clusters[0].r > 1e-3f ? e->clusters[0].r : 1.0f;
 		const float p[3][3] = {{c0[0], c0[1], c0[2]}, {c0[0] + s, c0[1], c0[2]}, {c0[0], c0[1] + s, c0[2]}};
@@ -412,15 +432,18 @@ static void io_cull(const io_entry *e, const vgl_io_transform *t) {
 		for (int q = 0; q < 4 && !out; q++)
 			out = pl[q][0] * c->c[0] + pl[q][1] * c->c[1] + pl[q][2] * c->c[2] + pl[q][3] < -c->r * pn[q];
 		if (!out && cone && c->cosa > 0.0f) {
-			/* Every triangle is discarded when sigma * dot(n, p - eye) > 0 for every normal n
-			 * of the cone and every point p of the sphere: with d = center - eye, t the angle
-			 * between sigma * axis and d, that holds when |d| cos(t + a) > r. */
-			const float d[3] = {c->c[0] - eye[0], c->c[1] - eye[1], c->c[2] - eye[2]};
-			const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-			if (len > c->r) {
-				const float ct = sigma * (d[0] * c->axis[0] + d[1] * c->axis[1] + d[2] * c->axis[2]) / len;
-				const float st = sqrtf(fmaxf(0.0f, 1.0f - ct * ct));
-				out = len * (ct * c->cosa - st * c->sina) > c->r;
+			/* Algebraic equivalent of len * (ct * cosa - st * sina) > r without sqrtf or division:
+			 * dot = sigma * dot(d, axis) = len * ct; lhs = dot * cosa - r > 0 and
+			 * lhs^2 > (len^2 - dot^2) * sina^2. */
+			const float d0 = c->c[0] - eye[0], d1 = c->c[1] - eye[1], d2 = c->c[2] - eye[2];
+			const float len2 = d0 * d0 + d1 * d1 + d2 * d2;
+			if (len2 > c->r * c->r) {
+				const float dot = sigma * (d0 * c->axis[0] + d1 * c->axis[1] + d2 * c->axis[2]);
+				const float lhs = dot * c->cosa - c->r;
+				if (lhs > 0.0f) {
+					const float perp2 = len2 - dot * dot;
+					out = perp2 <= 0.0f || lhs * lhs > perp2 * (c->sina * c->sina);
+				}
 			}
 		}
 		if (out) {

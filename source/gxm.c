@@ -803,6 +803,7 @@ void vglSetDisplayBufferCount(int count) {
 }
 
 void vglSwapBuffers(GLboolean has_commondialog) {
+	vgl_error = GL_NO_ERROR;
 #ifdef HAVE_TEX_CACHE
 	vgl_tex_cache_service();
 #endif
