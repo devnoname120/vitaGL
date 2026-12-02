@@ -200,6 +200,10 @@ typedef struct texture {
 	GLboolean stored; // In memory, and the pack file still has this exact content
 	struct texture *next;
 	struct texture *prev;
+	SceGxmTexture proxy_gxm_tex; // Low-res proxy bound while async restore is in flight
+	uint32_t async_gen; // Bumped on evict/delete/re-upload to invalidate stale worker reads
+	uint16_t proxy_slot; // 0xFFFF = none
+	uint8_t async_state; // 0 = resident/sync, 1 = proxy idle, 2 = queued/reading
 #endif
 	uint8_t status;
 	uint8_t mip_count;
@@ -246,13 +250,29 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 void vgl_tex_cache_service(void);
 void vgl_tex_cache_idle_begin(void);
 void vgl_tex_cache_idle_end(void);
+extern uint8_t vgl_tex_async_mode;
+void vgl_tex_async_request(struct texture *tex);
+void vgl_tex_async_cancel(struct texture *tex);
+void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, struct texture *tex);
 // The content is about to change: the stored copy no longer matches
 #define tex_cache_modified(tex) (tex)->stored = GL_FALSE;
 #define mark_as_cacheable(tex) vgl_tex_cache_link(tex);
 #define restore_tex_cache(tex) \
-	if ((tex)->last_frame == OBJ_CACHED) { \
+	if ((tex)->async_state) { \
+		if ((tex)->async_state == 1) \
+			vgl_tex_async_request(tex); \
+	} else if ((tex)->last_frame == OBJ_CACHED) { \
 		vgl_tex_cache_restore(tex); \
 	}
+#define vgl_bind_frag_tex(ctx, unit, tex) \
+	do { \
+		if ((tex)->async_state) \
+			vgl_tex_async_bind_frag((ctx), (unit), (tex)); \
+		else \
+			sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex); \
+	} while (0)
+#else
+#define vgl_bind_frag_tex(ctx, unit, tex) sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex)
 #endif
 
 // Internal constants set in bootup phase

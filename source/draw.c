@@ -615,7 +615,7 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
 #ifndef TEXTURES_SPEEDHACK
 			texture_slots[tex_unit->tex_id[0]].last_frame = vgl_framecount;
 #endif
-			sceGxmSetFragmentTexture(gxm_context, 0, &texture_slots[tex_unit->tex_id[0]].gxm_tex);
+			vgl_bind_frag_tex(gxm_context, 0, &texture_slots[tex_unit->tex_id[0]]);
 			sceGxmSetVertexStream(gxm_context, 1, texture_object);
 			if (ffp_vertex_num_params > 2)
 				sceGxmSetVertexStream(gxm_context, 2, color_object);

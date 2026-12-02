@@ -146,6 +146,8 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 }
 
 #ifdef HAVE_TEX_CACHE
+#include "tex_lz4.inc"
+#include "tex_proxy.inc"
 /* No pixels, allocator calls or I/O in this hook. Consumers get a slot id and
  * the exact (offset,size) extent that its disk-only reference enters or leaves.
  * Absent in builds without a measurement consumer. */
@@ -222,6 +224,349 @@ static tex_cache_record tex_cache_table[TEX_CACHE_TABLE_SIZE];
 static uint32_t tex_cache_table_used = 0;
 static GLboolean tex_cache_unusable = GL_FALSE;
 static uint8_t tex_cache_bounce[128 * 1024] __attribute__((aligned(64)));
+static char tex_cache_pack_path[300];
+
+#define TEX_PACK_MAGIC_RAW 0x30574152u /* "RAW0" */
+#define TEX_PACK_MAGIC_LZ4 0x345A4C56u /* "VLZ4" */
+typedef struct {
+	uint32_t magic;
+	uint32_t payload;
+} tex_pack_hdr;
+
+/* Async low-res proxy + background restore (0=sync exact, 1=16x16 proxy, 2=4x4 proxy). */
+#ifndef BIOSHOCK_ASYNC_TEXTURE_PROXY
+#define BIOSHOCK_ASYNC_TEXTURE_PROXY 0
+#endif
+uint8_t vgl_tex_async_mode = (uint8_t)BIOSHOCK_ASYNC_TEXTURE_PROXY;
+static GLboolean tex_async_mode_loaded = GL_FALSE;
+
+#define PROXY_MAX_SLOTS 1024u
+#define PROXY_SLOT_BYTES 1024u /* 16x16 RGBA8 */
+static uint8_t *proxy_slab = NULL;
+static uint32_t proxy_bitmap[PROXY_MAX_SLOTS / 32u];
+
+#define ASYNC_Q_CAP 256u
+typedef struct {
+	uint16_t tex_idx;
+	uint32_t gen;
+	uint64_t where;
+} tex_async_req;
+
+#define ASYNC_READY_CAP 8u
+typedef struct {
+	uint16_t tex_idx;
+	uint32_t gen;
+	uint64_t where;
+	uint32_t size;
+	uint8_t *buf;
+} tex_async_ready;
+
+static tex_async_req async_req_q[ASYNC_Q_CAP];
+static volatile uint32_t async_req_head = 0, async_req_tail = 0;
+static tex_async_ready async_ready_q[ASYNC_READY_CAP];
+static volatile uint32_t async_ready_head = 0, async_ready_tail = 0;
+static SceUID async_sema = -1, async_thread = -1, async_pack_fd = -1;
+
+void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
+
+static void tex_async_load_config(void) {
+	if (tex_async_mode_loaded)
+		return;
+	tex_async_mode_loaded = GL_TRUE;
+	SceUID fd = sceIoOpen("ux0:data/bioshock/loader/tex_async.txt", SCE_O_RDONLY, 0);
+	if (fd >= 0) {
+		char buf[16] = {0};
+		int n = sceIoRead(fd, buf, sizeof(buf) - 1);
+		sceIoClose(fd);
+		if (n > 0 && buf[0] >= '0' && buf[0] <= '2')
+			vgl_tex_async_mode = (uint8_t)(buf[0] - '0');
+	}
+}
+
+static uint16_t proxy_alloc_slot(void) {
+	if (!proxy_slab) {
+		proxy_slab = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu(4096, PROXY_MAX_SLOTS * PROXY_SLOT_BYTES);
+		if (!proxy_slab)
+			return 0xFFFFu;
+	}
+	for (uint32_t w = 0; w < PROXY_MAX_SLOTS / 32u; w++) {
+		uint32_t inv = ~proxy_bitmap[w];
+		if (inv) {
+			uint32_t bit = (uint32_t)__builtin_ctz(inv);
+			proxy_bitmap[w] |= (1u << bit);
+			return (uint16_t)(w * 32u + bit);
+		}
+	}
+	return 0xFFFFu;
+}
+
+static void proxy_free_slot(uint16_t slot) {
+	if (slot < PROXY_MAX_SLOTS)
+		proxy_bitmap[slot >> 5] &= ~(1u << (slot & 31u));
+}
+
+static GLboolean tex_build_proxy(texture *tex) {
+	if (!vgl_tex_async_mode || !tex->data)
+		return GL_FALSE;
+	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+	SceGxmTextureBaseFormat base = (SceGxmTextureBaseFormat)(fmt & 0x9F000000u);
+	uint32_t w = sceGxmTextureGetWidth(&tex->gxm_tex);
+	uint32_t h = sceGxmTextureGetHeight(&tex->gxm_tex);
+	if (w < 8u || h < 8u || (w & (w - 1u)) || (h & (h - 1u)))
+		return GL_FALSE;
+	GLboolean is_pvrtc4 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP);
+	GLboolean is_rgba8 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8);
+	if (!is_pvrtc4 && !is_rgba8)
+		return GL_FALSE;
+	uint16_t slot = proxy_alloc_slot();
+	if (slot == 0xFFFFu)
+		return GL_FALSE;
+	uint32_t *dst = (uint32_t *)(proxy_slab + (uint32_t)slot * PROXY_SLOT_BYTES);
+	uint32_t dim = (vgl_tex_async_mode == 2) ? 4u : 16u;
+	uint32_t tmp[16 * 16];
+	if (is_pvrtc4) {
+		vgl_proxy_from_pvrtc4(tex->data, w, h, tmp, dim);
+	} else {
+		int is_swiz = (sceGxmTextureGetType(&tex->gxm_tex) != SCE_GXM_TEXTURE_LINEAR);
+		vgl_proxy_from_rgba8(tex->data, w, h, is_swiz, tmp, dim);
+	}
+	SceGxmTextureFormat proxy_fmt = is_rgba8 ? fmt : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+	if (dim == 16u) {
+		vgl_fast_memcpy(dst, tmp, 16u * 16u * 4u);
+		if (sceGxmTextureInitLinear(&tex->proxy_gxm_tex, dst, proxy_fmt, 16u, 16u, 1u) < 0) {
+			proxy_free_slot(slot);
+			return GL_FALSE;
+		}
+	} else {
+		uint32_t swiz4[16];
+		for (uint32_t y = 0; y < 4u; y++)
+			for (uint32_t x = 0; x < 4u; x++)
+				swiz4[vgl_gxm_morton(x, y, 4u, 4u)] = tmp[y * 4u + x];
+		vgl_fast_memcpy(dst, swiz4, 16u * 4u);
+		if (sceGxmTextureInitSwizzled(&tex->proxy_gxm_tex, dst, proxy_fmt, 4u, 4u, 1u) < 0) {
+			proxy_free_slot(slot);
+			return GL_FALSE;
+		}
+	}
+	vglSetTexMinFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+	vglSetTexMagFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+	vglSetTexMipFilter(&tex->proxy_gxm_tex, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+	vglSetTexMipmapCount(&tex->proxy_gxm_tex, 0);
+	tex->proxy_slot = slot;
+	return GL_TRUE;
+}
+
+static GLboolean tex_cache_read_fd(SceUID fd, uint64_t where, uint8_t *dst, uint32_t orig_size,
+	GLboolean dst_is_uncached, const volatile uint32_t *gen_ptr, uint32_t expect_gen) {
+	SceOff off = (SceOff)(where >> 24);
+	tex_pack_hdr hdr;
+	if (sceIoPread(fd, &hdr, sizeof(hdr), off) != (int)sizeof(hdr))
+		return GL_FALSE;
+	off += (SceOff)sizeof(hdr);
+	if (hdr.magic == TEX_PACK_MAGIC_RAW && hdr.payload == orig_size) {
+		uint8_t local_bounce[64 * 1024];
+		for (uint32_t done = 0; done < orig_size;) {
+			if (gen_ptr && __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) != expect_gen)
+				return GL_FALSE;
+			uint32_t part = orig_size - done < 65536u ? orig_size - done : 65536u;
+			if (dst_is_uncached) {
+				if (sceIoPread(fd, local_bounce, part, off + done) != (int)part)
+					return GL_FALSE;
+				vgl_fast_memcpy(dst + done, local_bounce, part);
+			} else {
+				if (sceIoPread(fd, dst + done, part, off + done) != (int)part)
+					return GL_FALSE;
+			}
+			done += part;
+		}
+		return GL_TRUE;
+	}
+	if (hdr.magic == TEX_PACK_MAGIC_LZ4 && hdr.payload > 0 && hdr.payload <= orig_size) {
+		uint8_t *comp = (uint8_t *)malloc(hdr.payload);
+		if (!comp)
+			return GL_FALSE;
+		for (uint32_t done = 0; done < hdr.payload;) {
+			if (gen_ptr && __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) != expect_gen) {
+				free(comp);
+				return GL_FALSE;
+			}
+			uint32_t part = hdr.payload - done < 65536u ? hdr.payload - done : 65536u;
+			if (sceIoPread(fd, comp + done, part, off + done) != (int)part) {
+				free(comp);
+				return GL_FALSE;
+			}
+			done += part;
+		}
+		uint8_t *dec = dst_is_uncached ? (uint8_t *)malloc(orig_size) : dst;
+		if (!dec) {
+			free(comp);
+			return GL_FALSE;
+		}
+		uint32_t got = vgl_lz4_decompress_safe(comp, hdr.payload, dec, orig_size);
+		free(comp);
+		if (got != orig_size) {
+			if (dst_is_uncached)
+				free(dec);
+			return GL_FALSE;
+		}
+		if (dst_is_uncached) {
+			vgl_fast_memcpy(dst, dec, orig_size);
+			free(dec);
+		}
+		return GL_TRUE;
+	}
+	return GL_FALSE;
+}
+
+static int tex_async_worker_main(SceSize args, void *argp) {
+	(void)args;
+	(void)argp;
+	for (;;) {
+		sceKernelWaitSema(async_sema, 1, NULL);
+		for (;;) {
+			uint32_t tail = __atomic_load_n(&async_req_tail, __ATOMIC_RELAXED);
+			uint32_t head = __atomic_load_n(&async_req_head, __ATOMIC_ACQUIRE);
+			if (tail == head)
+				break;
+			tex_async_req req = async_req_q[tail & (ASYNC_Q_CAP - 1u)];
+			__atomic_store_n(&async_req_tail, tail + 1u, __ATOMIC_RELEASE);
+
+			if (req.tex_idx >= TEXTURES_NUM)
+				continue;
+			texture *tex = &texture_slots[req.tex_idx];
+			if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) != req.gen)
+				continue;
+			if (async_pack_fd < 0 && tex_cache_pack_path[0])
+				async_pack_fd = sceIoOpen(tex_cache_pack_path, SCE_O_RDONLY, 0);
+			if (async_pack_fd < 0)
+				continue;
+
+			uint32_t orig_size = (uint32_t)(req.where & 0xFFFFFFu);
+			/* Wait if ready queue is full */
+			while (__atomic_load_n(&async_ready_head, __ATOMIC_RELAXED) -
+				   __atomic_load_n(&async_ready_tail, __ATOMIC_ACQUIRE) >= ASYNC_READY_CAP) {
+				if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) != req.gen)
+					break;
+				sceKernelDelayThread(1000);
+			}
+			if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) != req.gen)
+				continue;
+
+			uint8_t *buf = (uint8_t *)malloc(orig_size);
+			if (!buf)
+				continue;
+			if (!tex_cache_read_fd(async_pack_fd, req.where, buf, orig_size, GL_FALSE, &tex->async_gen, req.gen)) {
+				free(buf);
+				continue;
+			}
+			uint32_t rhead = __atomic_load_n(&async_ready_head, __ATOMIC_RELAXED);
+			tex_async_ready *slot = &async_ready_q[rhead & (ASYNC_READY_CAP - 1u)];
+			slot->tex_idx = req.tex_idx;
+			slot->gen = req.gen;
+			slot->where = req.where;
+			slot->size = orig_size;
+			slot->buf = buf;
+			__atomic_store_n(&async_ready_head, rhead + 1u, __ATOMIC_RELEASE);
+		}
+	}
+	return 0;
+}
+
+static void tex_async_ensure_worker(void) {
+	if (async_thread >= 0)
+		return;
+	async_sema = sceKernelCreateSema("vgl-tex-async-sema", 0, 0, ASYNC_Q_CAP, NULL);
+	if (async_sema < 0)
+		return;
+	async_thread = sceKernelCreateThread("vgl-tex-async", tex_async_worker_main, 0x10000100 + 8,
+		0x20000, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
+	if (async_thread >= 0)
+		sceKernelStartThread(async_thread, 0, NULL);
+}
+
+void vgl_tex_async_request(texture *tex) {
+	if (tex->async_state != 1)
+		return;
+	tex_async_ensure_worker();
+	if (async_thread < 0) {
+		vgl_tex_cache_restore(tex);
+		return;
+	}
+	uint32_t head = __atomic_load_n(&async_req_head, __ATOMIC_RELAXED);
+	uint32_t tail = __atomic_load_n(&async_req_tail, __ATOMIC_ACQUIRE);
+	if (head - tail >= ASYNC_Q_CAP)
+		return; /* Will re-request on next frame */
+	tex_async_req *r = &async_req_q[head & (ASYNC_Q_CAP - 1u)];
+	r->tex_idx = (uint16_t)(tex - texture_slots);
+	r->gen = tex->async_gen;
+	r->where = tex->hash;
+	tex->async_state = 2;
+	__atomic_store_n(&async_req_head, head + 1u, __ATOMIC_RELEASE);
+	sceKernelSignalSema(async_sema, 1);
+}
+
+void vgl_tex_async_cancel(texture *tex) {
+	if (!tex->async_state)
+		return;
+	__atomic_add_fetch(&tex->async_gen, 1u, __ATOMIC_ACQ_REL);
+	if (tex->proxy_slot != 0xFFFFu) {
+		proxy_free_slot(tex->proxy_slot);
+		tex->proxy_slot = 0xFFFFu;
+	}
+	tex->async_state = 0;
+}
+
+void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, texture *tex) {
+	vglSetTexUMode(&tex->proxy_gxm_tex, sceGxmTextureGetUAddrMode(&tex->gxm_tex));
+	vglSetTexVMode(&tex->proxy_gxm_tex, sceGxmTextureGetVAddrMode(&tex->gxm_tex));
+	sceGxmSetFragmentTexture(ctx, unit, &tex->proxy_gxm_tex);
+}
+
+static void vgl_tex_async_commit(void) {
+	uint32_t committed_bytes = 0;
+	uint32_t committed_count = 0;
+	while (committed_count < 4u && committed_bytes < (768u << 10)) {
+		uint32_t tail = __atomic_load_n(&async_ready_tail, __ATOMIC_RELAXED);
+		uint32_t head = __atomic_load_n(&async_ready_head, __ATOMIC_ACQUIRE);
+		if (tail == head)
+			break;
+		tex_async_ready item = async_ready_q[tail & (ASYNC_READY_CAP - 1u)];
+		__atomic_store_n(&async_ready_tail, tail + 1u, __ATOMIC_RELEASE);
+
+		texture *tex = &texture_slots[item.tex_idx];
+		if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) != item.gen || tex->async_state != 2) {
+			free(item.buf);
+			continue;
+		}
+		uint32_t start = sceKernelGetProcessTimeLow();
+		void *data = gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, item.size);
+		if (!data) {
+			free(item.buf);
+			tex->async_state = 1; /* Retry on a later frame */
+			vgl_tex_cache_failures++;
+			break;
+		}
+		vgl_fast_memcpy(data, item.buf, item.size);
+		free(item.buf);
+		sceGxmTextureSetData(&tex->gxm_tex, data);
+		tex->data = data;
+		if (tex->proxy_slot != 0xFFFFu) {
+			proxy_free_slot(tex->proxy_slot);
+			tex->proxy_slot = 0xFFFFu;
+		}
+		tex->async_state = 0;
+		tex->last_frame = vgl_framecount;
+		vgl_tex_cache_link(tex);
+		tex->hash = item.where;
+		tex->stored = GL_TRUE;
+		tex_cache_trace_event(2, tex);
+		vgl_tex_cache_restores++;
+		vgl_tex_cache_restored_kib += item.size >> 10;
+		vgl_tex_cache_restore_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
+		committed_bytes += item.size;
+		committed_count++;
+	}
+}
 
 static tex_cache_record *tex_cache_find(uint64_t hash, uint32_t size, GLboolean for_insert) {
 	uint32_t slot = (uint32_t)(hash ^ (hash >> 32)) & (TEX_CACHE_TABLE_SIZE - 1);
@@ -242,8 +587,9 @@ static GLboolean tex_cache_open(void) {
 		return GL_FALSE;
 	tex_cache_unusable = GL_TRUE;
 	char pack_name[300], index_name[300];
-	sprintf(pack_name, "%s/textures.pak", vgl_file_cache_path);
-	sprintf(index_name, "%s/textures.idx", vgl_file_cache_path);
+	sprintf(pack_name, "%s/textures_v2.pak", vgl_file_cache_path);
+	sprintf(index_name, "%s/textures_v2.idx", vgl_file_cache_path);
+	tex_async_load_config();
 	SceUID pack = sceIoOpen(pack_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
 	SceUID index = sceIoOpen(index_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
 	if (pack < 0 || index < 0) {
@@ -276,7 +622,7 @@ static GLboolean tex_cache_open(void) {
 			break;
 		for (int i = 0; i < got / (int)sizeof(tex_cache_record); i++) {
 			uint32_t size = (uint32_t)(chunk[i].where & 0xFFFFFF);
-			if (!size || (chunk[i].where >> 24) + size > (uint64_t)pack_size)
+			if (!size || (chunk[i].where >> 24) + sizeof(tex_pack_hdr) > (uint64_t)pack_size)
 				continue;
 			tex_cache_record *r = tex_cache_find(chunk[i].hash, size, GL_TRUE);
 			if (r && !r->where) {
@@ -288,6 +634,7 @@ static GLboolean tex_cache_open(void) {
 	}
 	tex_cache_pack = pack;
 	tex_cache_index = index;
+	strcpy(tex_cache_pack_path, pack_name);
 	tex_cache_pack_size = (uint64_t)pack_size;
 	tex_cache_index_size = (uint64_t)index_size;
 	tex_cache_unusable = GL_FALSE;
@@ -295,7 +642,7 @@ static GLboolean tex_cache_open(void) {
 }
 
 // Stores a block unless one with this content is stored already; where it is, or 0
-static uint64_t tex_cache_store(const void *data, uint32_t size) {
+static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compress) {
 	if (size > TEX_CACHE_MAX_SIZE || !tex_cache_open())
 		return 0;
 	uint64_t hash = XXH3_64bits(data, size);
@@ -304,17 +651,40 @@ static uint64_t tex_cache_store(const void *data, uint32_t size) {
 		return 0;
 	if (r->where)
 		return r->where;
-	if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size > TEX_CACHE_PACK_LIMIT)
+	if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size + sizeof(tex_pack_hdr) > TEX_CACHE_PACK_LIMIT)
 		return 0;
-	if (sceIoPwrite(tex_cache_pack, data, size, (SceOff)tex_cache_pack_size) != (int)size)
+	tex_pack_hdr hdr = {TEX_PACK_MAGIC_RAW, size};
+	const void *payload_ptr = data;
+	uint8_t *lz4_buf = NULL;
+	if (compress && size >= 16384u && size <= (4u << 20)) {
+		uint32_t max_out = size - 64u;
+		uint8_t *src_cached = (uint8_t *)malloc(size);
+		lz4_buf = (uint8_t *)malloc(max_out);
+		if (src_cached && lz4_buf) {
+			vgl_fast_memcpy(src_cached, data, size);
+			uint32_t csize = vgl_lz4_compress(src_cached, size, lz4_buf, max_out);
+			if (csize > 0 && csize + sizeof(tex_pack_hdr) < size) {
+				hdr.magic = TEX_PACK_MAGIC_LZ4;
+				hdr.payload = csize;
+				payload_ptr = lz4_buf;
+			}
+		}
+		free(src_cached);
+	}
+	SceOff off = (SceOff)tex_cache_pack_size;
+	if (sceIoPwrite(tex_cache_pack, &hdr, sizeof(hdr), off) != (int)sizeof(hdr) ||
+		sceIoPwrite(tex_cache_pack, payload_ptr, hdr.payload, off + (SceOff)sizeof(hdr)) != (int)hdr.payload) {
+		free(lz4_buf);
 		return 0;
+	}
+	free(lz4_buf);
 	tex_cache_record record = {hash, tex_cache_pack_size << 24 | size};
 	if (sceIoPwrite(tex_cache_index, &record, sizeof(record), (SceOff)tex_cache_index_size) != (int)sizeof(record))
 		return 0;
 	*r = record;
 	tex_cache_index_size += sizeof(record);
 	tex_cache_table_used++;
-	tex_cache_pack_size += size;
+	tex_cache_pack_size += (uint64_t)((sizeof(hdr) + hdr.payload + 15u) & ~15u);
 	vgl_tex_cache_writes++;
 	return record.where;
 }
@@ -361,13 +731,16 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	uint32_t size = vgl_malloc_usable_size(tex->data);
 	if (size < TEX_CACHE_MIN_SIZE)
 		return 0;
+	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+	GLboolean is_uncompressed = !(fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_UBC3);
 	// Unchanged since it was read back: nothing to hash or write
-	uint64_t where = tex->stored && (uint32_t)(tex->hash & 0xFFFFFF) == size ? tex->hash : tex_cache_store(tex->data, size);
+	uint64_t where = tex->stored && (uint32_t)(tex->hash & 0xFFFFFF) == size ? tex->hash : tex_cache_store(tex->data, size, is_uncompressed);
 	if (!where) {
 		vgl_tex_cache_failures++;
 		return 0;
 	}
 	vgl_tex_cache_unlink(tex);
+	GLboolean has_proxy = tex_build_proxy(tex);
 	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
 	vgl_free(tex->data);
 	tex->data = (void *)1;
@@ -379,6 +752,13 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	}
 	tex->hash = where;
 	tex->last_frame = OBJ_CACHED;
+	__atomic_add_fetch(&tex->async_gen, 1u, __ATOMIC_ACQ_REL);
+	if (has_proxy) {
+		tex->async_state = 1;
+	} else {
+		tex->proxy_slot = 0xFFFFu;
+		tex->async_state = 0;
+	}
 	tex_cache_trace_event(1, tex);
 	vgl_tex_cache_evictions++;
 	vgl_tex_cache_evicted_kib += size >> 10;
@@ -536,7 +916,7 @@ uint32_t vgl_tex_dump(char *out, uint32_t room) {
 	uint32_t used = 0;
 	for (int i = 0; i < TEXTURES_NUM && room - used > 96; i++) {
 		texture *tex = &texture_slots[i];
-		if (tex->last_frame == OBJ_CACHED || !tex->data || !vgl_mem_block_usable(tex->data))
+		if (tex->async_state || tex->last_frame == OBJ_CACHED || !tex->data || !vgl_mem_block_usable(tex->data))
 			continue;
 		int n = sceClibSnprintf(out + used, room - used, "T %08X %u %08X %u %u %u %u\n", (unsigned)((uintptr_t)tex->data - 4),
 			(unsigned)vgl_mem_block_usable(tex->data), (unsigned)vglGetTexFormat(&tex->gxm_tex),
@@ -562,13 +942,14 @@ uint32_t vgl_tex_cache_inventory(uint32_t *out, uint32_t words) {
 	uint32_t pos = 8;
 	for (uint32_t i = 0; i < TEXTURES_NUM; i++) {
 		texture *tex = &texture_slots[i];
-		if (tex->status != TEX_VALID || (tex->last_frame != OBJ_CACHED && !tex->stored)) continue;
+		GLboolean evicted = tex->async_state || tex->last_frame == OBJ_CACHED;
+		if (tex->status != TEX_VALID || (!evicted && !tex->stored)) continue;
 		if (words - pos < 8) { out[7] = 1; break; }
 		out[pos++] = i; out[pos++] = (uint32_t)(tex->hash >> 24);
 		out[pos++] = (uint32_t)(tex->hash & 0xFFFFFF); out[pos++] = (uint32_t)vglGetTexFormat(&tex->gxm_tex);
 		out[pos++] = (uint32_t)sceGxmTextureGetWidth(&tex->gxm_tex);
 		out[pos++] = (uint32_t)sceGxmTextureGetHeight(&tex->gxm_tex);
-		out[pos++] = tex->mip_count; out[pos++] = tex->last_frame == OBJ_CACHED ? 1 : 2;
+		out[pos++] = tex->mip_count; out[pos++] = evicted ? 1 : 2;
 		out[6]++;
 	}
 	return pos;
@@ -577,6 +958,7 @@ uint32_t vgl_tex_cache_inventory(uint32_t *out, uint32_t words) {
 // The census every 300 calls (each swap calls this), for the application's diagnostics
 uint32_t vgl_tex_cache_census_now[12];
 void vgl_tex_cache_service(void) {
+	vgl_tex_async_commit();
 	static uint32_t calls;
 	if (++calls % 300 == 0)
 		vgl_tex_cache_census(vgl_tex_cache_census_now);
@@ -598,7 +980,7 @@ void vgl_tex_cache_census(uint32_t out[12]) {
 		out[i] = 0;
 	for (int i = 0; i < TEXTURES_NUM; i++) {
 		texture *tex = &texture_slots[i];
-		if (tex->last_frame == OBJ_CACHED) {
+		if (tex->async_state || tex->last_frame == OBJ_CACHED) {
 			out[8]++;
 			continue;
 		}
@@ -627,8 +1009,8 @@ void vgl_tex_cache_census(uint32_t out[12]) {
 	}
 }
 
-void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
 GLboolean vgl_tex_cache_restore(texture *tex) {
+	vgl_tex_async_cancel(tex);
 	uint32_t size = (uint32_t)(tex->hash & 0xFFFFFF);
 	uint32_t start = sceKernelGetProcessTimeLow();
 	void *data = tex_cache_pack >= 0 ? gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size) : NULL;
@@ -636,16 +1018,10 @@ GLboolean vgl_tex_cache_restore(texture *tex) {
 		vgl_tex_cache_failures++;
 		return GL_FALSE;
 	}
-	// Through cached memory: reading a file straight into the uncached pools is several times slower
-	for (uint32_t done = 0; done < size;) {
-		uint32_t part = size - done < sizeof(tex_cache_bounce) ? size - done : sizeof(tex_cache_bounce);
-		if (sceIoPread(tex_cache_pack, tex_cache_bounce, part, (SceOff)((tex->hash >> 24) + done)) != (int)part) {
-			vgl_free(data);
-			vgl_tex_cache_failures++;
-			return GL_FALSE;
-		}
-		vgl_fast_memcpy((uint8_t *)data + done, tex_cache_bounce, part);
-		done += part;
+	if (!tex_cache_read_fd(tex_cache_pack, tex->hash, (uint8_t *)data, size, GL_TRUE, NULL, 0)) {
+		vgl_free(data);
+		vgl_tex_cache_failures++;
+		return GL_FALSE;
 	}
 	sceGxmTextureSetData(&tex->gxm_tex, data);
 	tex->data = data;
@@ -1350,7 +1726,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
 
 void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
 #ifdef HAVE_TEX_CACHE
-	if (mip_level && tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+	if (mip_level && (tex->async_state || tex->last_frame == OBJ_CACHED) && !vgl_tex_cache_restore(tex))
 		return;
 #endif
 	// If there's already a texture in passed texture object we first dealloc it
@@ -1501,7 +1877,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 
 void gpu_alloc_mipmaps(int level, texture *tex) {
 #ifdef HAVE_TEX_CACHE
-	if (tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+	if ((tex->async_state || tex->last_frame == OBJ_CACHED) && !vgl_tex_cache_restore(tex))
 		return;
 #endif
 #ifdef HAVE_DEPTH_TEXTURES

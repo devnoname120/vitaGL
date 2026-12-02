@@ -1003,7 +1003,7 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
 #endif	
 
 #ifdef HAVE_TEX_CACHE
-	if (tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+	if ((tex->async_state || tex->last_frame == OBJ_CACHED) && !vgl_tex_cache_restore(tex))
 		return;
 	tex_cache_modified(tex)
 #endif
@@ -2744,7 +2744,7 @@ void *vglGetTexDataPointer(GLenum target) {
 	case GL_TEXTURE_1D:
 #endif
 #ifdef HAVE_TEX_CACHE
-		if (tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(tex))
+		if ((tex->async_state || tex->last_frame == OBJ_CACHED) && !vgl_tex_cache_restore(tex))
 			return NULL;
 		tex_cache_modified(tex)
 #endif

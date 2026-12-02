@@ -1185,7 +1185,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			vgl_bind_frag_tex(gxm_context, i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1448,7 +1448,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			vgl_bind_frag_tex(gxm_context, i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1747,7 +1747,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			vgl_bind_frag_tex(gxm_context, i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -2112,7 +2112,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
 #ifndef TEXTURES_SPEEDHACK
 			tex->last_frame = vgl_framecount;
 #endif
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			vgl_bind_frag_tex(gxm_context, i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
