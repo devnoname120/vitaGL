@@ -181,10 +181,12 @@ static uint32_t tex_cache_upload_seq = 0;
 #define TEX_CACHE_RECENT_UPLOADS 8
 // Not worth a file
 #define TEX_CACHE_MIN_SIZE (16 * 1024)
+static uint32_t async_alloc_backoff_until = 0;
 
 void vgl_tex_cache_unlink(texture *tex) {
 	if (!tex->prev && !tex->next && vgl_uncached_tex_head != tex)
 		return;
+	async_alloc_backoff_until = 0;
 	if (tex == vgl_uncached_tex_head)
 		vgl_uncached_tex_head = tex->next;
 	if (tex == vgl_uncached_tex_tail)
@@ -512,7 +514,10 @@ static void tex_async_ensure_worker(void) {
 void vgl_tex_async_request(texture *tex) {
 	if (tex->async_state != 1)
 		return;
-	if (tex->upload_frame && vgl_framecount >= tex->upload_frame && vgl_framecount - tex->upload_frame < 90u)
+	if (async_alloc_backoff_until && vgl_framecount < async_alloc_backoff_until)
+		return;
+	uint32_t cooldown = 240u + ((uint32_t)(tex - texture_slots) & 63u);
+	if (tex->upload_frame && vgl_framecount >= tex->upload_frame && vgl_framecount - tex->upload_frame < cooldown)
 		return;
 	tex_async_ensure_worker();
 	if (async_thread < 0) {
@@ -568,10 +573,30 @@ static void vgl_tex_async_commit(void) {
 		uint32_t start = sceKernelGetProcessTimeLow();
 		void *data = gpu_alloc_mapped_aligned_for_async_tex(MEM_ALIGNMENT, item.size);
 		if (!data) {
+			uint32_t failed_size = item.size;
 			free(item.buf);
-			tex->upload_frame = vgl_framecount ? vgl_framecount : 1u; /* 90-frame cooldown */
+			tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
 			tex->async_state = 1; /* Retry on a later frame */
 			vgl_tex_cache_failures++;
+			async_alloc_backoff_until = vgl_framecount + 180u;
+			/* Drain already-read items of >= failed_size so subsequent swaps don't repeat failed heap walks. */
+			for (;;) {
+				uint32_t t2 = __atomic_load_n(&async_ready_tail, __ATOMIC_RELAXED);
+				uint32_t h2 = __atomic_load_n(&async_ready_head, __ATOMIC_ACQUIRE);
+				if (t2 == h2)
+					break;
+				tex_async_ready *peek = &async_ready_q[t2 & (ASYNC_READY_CAP - 1u)];
+				if (peek->size < failed_size)
+					break;
+				tex_async_ready drop = *peek;
+				__atomic_store_n(&async_ready_tail, t2 + 1u, __ATOMIC_RELEASE);
+				free(drop.buf);
+				texture *dtex = &texture_slots[drop.tex_idx];
+				if (__atomic_load_n(&dtex->async_gen, __ATOMIC_ACQUIRE) == drop.gen && dtex->async_state == 2) {
+					dtex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+					dtex->async_state = 1;
+				}
+			}
 			break;
 		}
 		vgl_fast_memcpy(data, item.buf, item.size);
@@ -849,6 +874,7 @@ void vgl_finish_for_tex_cache(void);
 void vgl_tex_cache_idle_begin(void) {
 	vgl_finish_for_tex_cache();
 	tex_cache_idle = GL_TRUE;
+	async_alloc_backoff_until = 0;
 }
 void vgl_tex_cache_idle_end(void) {
 	tex_cache_idle = GL_FALSE;
@@ -1301,6 +1327,19 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 			return res;
 		}
 	}
+#ifdef HAVE_CUSTOM_HEAP
+	{
+		static const vglMemType gpu_win_types[2] = {VGL_MEM_VRAM, VGL_MEM_PHYCONT};
+		for (int w = 0; w < 2; w++) {
+			uint32_t cost = vgl_tex_cache_make_room(gpu_win_types[w], size, GL_TRUE);
+			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(gpu_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
+				res = vgl_memalign(alignment, size, gpu_win_types[w]);
+				if (res)
+					return res;
+			}
+		}
+	}
+#endif
 #endif
 	res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
 #else
@@ -1344,18 +1383,7 @@ static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t siz
 	if (res)
 		return res;
 #ifdef HAVE_GC_BEFORE_EXTRA_MEM
-	if (gc_has_pending()) {
-		vgl_gc_before_extra_mem_runs++;
-		sceGxmFinish(gxm_context);
-		for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
-			gc_run_cycle();
-			res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
-			if (res) {
-				vgl_gc_before_extra_mem_hits++;
-				return res;
-			}
-		}
-	}
+	/* Never call sceGxmFinish inside vglSwapBuffers; normal swap GC drains pending frees every frame. */
 	for (int round = 0; round < 4; round++) {
 		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
 			break;
@@ -1412,6 +1440,17 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
 		if (res)
 			return res;
+	}
+	{
+		static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
+		for (int w = 0; w < 3; w++) {
+			uint32_t cost = vgl_tex_cache_make_room(tex_win_types[w], size, GL_TRUE);
+			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(tex_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
+				res = vgl_memalign(alignment, size, tex_win_types[w]);
+				if (res)
+					return res;
+			}
+		}
 	}
 	if (vgl_mem_grow(size + alignment)) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
