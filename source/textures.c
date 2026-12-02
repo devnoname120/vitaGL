@@ -1031,6 +1031,7 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
 	}
 #endif
 	// Calculating start address of requested texture modification
+	vgl_transfer_wait();
 	uint8_t *ptr = (uint8_t *)tex->data;
 	if ((uintptr_t)ptr <= 1u)
 		return;
@@ -2748,6 +2749,7 @@ void *vglGetTexDataPointer(GLenum target) {
 			return NULL;
 		tex_cache_modified(tex)
 #endif
+		vgl_transfer_wait();
 		return tex->data;
 	default:
 		SET_GL_ERROR_WITH_RET(GL_INVALID_ENUM, NULL)

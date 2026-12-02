@@ -97,6 +97,67 @@ static void vgl_proxy_from_pvrtc4(const void *src, uint32_t w, uint32_t h, uint3
 	}
 }
 
+/* Generate a linear dim x dim (dim = 16 or 4) U8U8U8U8_ABGR proxy from a PVRTC2
+ * texture (width w, height h, power-of-two, w >= 16, h >= 8). */
+static void vgl_proxy_from_pvrtc2(const void *src, uint32_t w, uint32_t h, uint32_t *dst_linear, uint32_t dim) {
+	uint32_t bw = w >> 3;
+	uint32_t bh = h >> 2;
+	if (bw < 2u) bw = 2u;
+	if (bh < 2u) bh = 2u;
+	const uint32_t *words = (const uint32_t *)src;
+	for (uint32_t py = 0; py < dim; py++) {
+		uint32_t by = (py * bh) / dim;
+		for (uint32_t px = 0; px < dim; px++) {
+			uint32_t bx = (px * bw) / dim;
+			uint32_t bidx = vgl_gxm_morton(bx, by, bw, bh);
+			dst_linear[py * dim + px] = vgl_pvrtc4_block_avg_abgr(words[bidx * 2u + 1u]);
+		}
+	}
+}
+
+static inline uint32_t vgl_rgb565_avg_abgr(uint16_t c0, uint16_t c1, uint32_t a) {
+	uint32_t r0 = (c0 >> 11) & 0x1Fu, g0 = (c0 >> 5) & 0x3Fu, b0 = c0 & 0x1Fu;
+	uint32_t r1 = (c1 >> 11) & 0x1Fu, g1 = (c1 >> 5) & 0x3Fu, b1 = c1 & 0x1Fu;
+	r0 = (r0 << 3) | (r0 >> 2);
+	g0 = (g0 << 2) | (g0 >> 4);
+	b0 = (b0 << 3) | (b0 >> 2);
+	r1 = (r1 << 3) | (r1 >> 2);
+	g1 = (g1 << 2) | (g1 >> 4);
+	b1 = (b1 << 3) | (b1 >> 2);
+	uint32_t r = (r0 + r1 + 1u) >> 1;
+	uint32_t g = (g0 + g1 + 1u) >> 1;
+	uint32_t b = (b0 + b1 + 1u) >> 1;
+	return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
+/* Generate a linear dim x dim U8U8U8U8_ABGR proxy from a GXM-swizzled UBC1 (is_bc3=0)
+ * or UBC3 (is_bc3=1) texture (width w, height h, power-of-two >= 8). */
+static void vgl_proxy_from_ubc(const void *src, uint32_t w, uint32_t h, int is_bc3, uint32_t *dst_linear, uint32_t dim) {
+	uint32_t bw = w >> 2;
+	uint32_t bh = h >> 2;
+	if (bw < 1u) bw = 1u;
+	if (bh < 1u) bh = 1u;
+	const uint8_t *bytes = (const uint8_t *)src;
+	uint32_t stride = is_bc3 ? 16u : 8u;
+	for (uint32_t py = 0; py < dim; py++) {
+		uint32_t by = (py * bh) / dim;
+		for (uint32_t px = 0; px < dim; px++) {
+			uint32_t bx = (px * bw) / dim;
+			uint32_t bidx = vgl_gxm_morton(bx, by, bw, bh);
+			const uint8_t *blk = bytes + bidx * stride;
+			uint32_t a = 255u;
+			const uint8_t *cblk = blk;
+			if (is_bc3) {
+				a = ((uint32_t)blk[0] + (uint32_t)blk[1] + 1u) >> 1;
+				cblk = blk + 8;
+			}
+			uint16_t c0 = (uint16_t)cblk[0] | ((uint16_t)cblk[1] << 8);
+			uint16_t c1 = (uint16_t)cblk[2] | ((uint16_t)cblk[3] << 8);
+			dst_linear[py * dim + px] = vgl_rgb565_avg_abgr(c0, c1, a);
+		}
+	}
+}
+
 /* Generate a linear dim x dim proxy from a 32-bit RGBA8 texture (preserving channel
  * layout verbatim so proxy_gxm_tex keeps the original SceGxmTextureFormat). */
 static void vgl_proxy_from_rgba8(const void *src, uint32_t w, uint32_t h, int is_swizzled, uint32_t *dst_linear, uint32_t dim) {

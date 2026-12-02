@@ -76,7 +76,64 @@ static GLboolean scene_not_flushed = GL_FALSE; // Flag for when a scene had been
 SceGxmContext *gxm_context; // sceGxm context instance
 GLenum vgl_error = GL_NO_ERROR; // Error returned by glGetError
 SceGxmShaderPatcher *gxm_shader_patcher; // sceGxmShaderPatcher shader patcher instance
+vgl_create_frag_gles_fn vgl_create_frag_gles = NULL;
 GLboolean is_fbo_float = GL_FALSE; // Current framebuffer mode
+GLboolean vgl_transfer_pending = GL_FALSE; // Pending sceGxmTransferCopy / Downscale work
+
+/* Dynamically resolve SceGxmInternalForGles (lib/func NID 0x83149CAD) /
+ * sceGxmShaderPatcherCreateFragmentProgramForGles from the loaded SceGxm
+ * module export table with zero static ELF imports. */
+static void vgl_resolve_gxm_gles_patcher(void) {
+	if (vgl_create_frag_gles)
+		return;
+	static SceUID modules[256];
+	SceSize count = sizeof(modules) / sizeof(modules[0]);
+	if (sceKernelGetModuleList(0xff, modules, &count) < 0)
+		return;
+	for (SceSize m = 0; m < count && !vgl_create_frag_gles; m++) {
+		static SceKernelModuleInfo info;
+		vgl_memset(&info, 0, sizeof(info));
+		info.size = sizeof(info);
+		if (sceKernelGetModuleInfo(modules[m], &info) < 0 || strncmp(info.module_name, "SceGxm", 6) != 0)
+			continue;
+		const uint32_t *words = (const uint32_t *)info.segments[0].vaddr;
+		const uintptr_t low = (uintptr_t)words;
+		const uintptr_t high = low + info.segments[0].memsz;
+		const size_t word_count = info.segments[0].memsz / 4u;
+		if (!words || (low & 3u))
+			continue;
+		for (size_t k = 4; k + 4 <= word_count; k++) {
+			const uint16_t *head = (const uint16_t *)&words[k - 4];
+			const unsigned functions = head[3];
+			if (head[0] != 32 || !functions || functions > 1024)
+				continue;
+			const uintptr_t name = words[k + 1], nids = words[k + 2], entries = words[k + 3];
+			if (name < low || name + 22 > high || memcmp((const char *)name, "SceGxmInternalForGles", 22) != 0)
+				continue;
+			if ((nids & 3u) || (entries & 3u) || nids < low || nids + 4u * functions > high ||
+				entries < low || entries + 4u * functions > high)
+				continue;
+			for (unsigned f = 0; f < functions; f++) {
+				if (((const uint32_t *)nids)[f] == 0x83149CADu) {
+					const uintptr_t addr = ((const uint32_t *)entries)[f];
+					if ((addr & ~(uintptr_t)1u) >= low && addr < high) {
+						vgl_fast_memcpy(&vgl_create_frag_gles, &addr, sizeof(addr));
+					}
+					break;
+				}
+			}
+			if (!vgl_create_frag_gles && functions == 1) {
+				const uintptr_t addr = ((const uint32_t *)entries)[0];
+				if ((addr & ~(uintptr_t)1u) >= low && addr < high) {
+					vgl_fast_memcpy(&vgl_create_frag_gles, &addr, sizeof(addr));
+				}
+			}
+			if (vgl_create_frag_gles)
+				break;
+		}
+	}
+	sceClibPrintf("[vgl] SceGxmInternalForGles=%p\n", (void *)vgl_create_frag_gles);
+}
 
 #ifndef STORE_DEPTH_STENCIL
 extern GLboolean skip_scissor_invalidation; // Flag whether to skip mask update bit invalidation pass during scissor test region update
@@ -409,6 +466,7 @@ void init_gxm(void) {
 
 	// Initializing sceGxm
 	sceGxmVshInitialize(&gxm_init_params);
+	vgl_resolve_gxm_gles_patcher();
 	gxm_initialized = GL_TRUE;
 
 #ifdef HAVE_DEVKIT
@@ -803,11 +861,13 @@ void vglSetDisplayBufferCount(int count) {
 }
 
 void vglSwapBuffers(GLboolean has_commondialog) {
-	vgl_error = GL_NO_ERROR;
 #ifdef HAVE_TEX_CACHE
 	vgl_tex_cache_service();
 #endif
 	THREAD_SAFE()
+#ifdef HAVE_ASYNC_SHADERS
+	shd_async_frame_step(2);
+#endif
 
 #ifndef SKIP_SPLASHSCREEN
 	// Ignore display swaps during splashscreen since we handle them in the splashscreen thread
@@ -1027,6 +1087,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 	}
 
 	// Starting garbage collector job
+	vgl_transfer_wait();
 #ifdef HAVE_SINGLE_THREADED_GC
 	garbage_collector(0, NULL);
 #else
@@ -1037,12 +1098,20 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 
 #ifdef HAVE_TEX_CACHE
 void vgl_finish_for_tex_cache(void) {
-	if (scene_not_flushed) {
+	if (needs_end_scene) {
+		scene_end();
+		needs_end_scene = GL_FALSE;
+		needs_scene_reset = GL_TRUE;
 		dirty_framebuffer = GL_TRUE;
-		scene_reset();
-		sceGxmFinish(gxm_context);
-		scene_not_flushed = GL_FALSE;
+		dirty_frag_unifs = 0xFFFFFFFF;
+		dirty_vert_unifs = 0xFFFF;
+		dirty_shader_frag_unifs = GL_TRUE;
+		dirty_shader_vert_unifs = GL_TRUE;
 	}
+	scene_not_flushed = GL_FALSE;
+	if (gxm_context)
+		sceGxmFinish(gxm_context);
+	vgl_transfer_wait();
 }
 #endif
 
@@ -1050,12 +1119,14 @@ void glFinish(void) {
 	THREAD_SAFE()
 
 	// Waiting for GPU to finish drawing jobs
-	if (scene_not_flushed) {
+	if (needs_end_scene || scene_not_flushed) {
 		dirty_framebuffer = GL_TRUE;
 		scene_reset();
-		sceGxmFinish(gxm_context);
 		scene_not_flushed = GL_FALSE;
 	}
+	if (gxm_context)
+		sceGxmFinish(gxm_context);
+	vgl_transfer_wait();
 }
 
 void glReleaseShaderCompiler(void) {

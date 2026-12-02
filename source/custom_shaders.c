@@ -38,6 +38,9 @@
 #include "utils/xxhash_utils.h"
 #ifdef HAVE_SHADER_CACHE
 char vgl_shader_cache_path[256];
+#ifdef HAVE_SHADER_PACK
+#include "utils/shader_pack.inc"
+#endif
 #endif
 #ifdef HAVE_TEX_CACHE
 char vgl_file_cache_path[256];
@@ -246,7 +249,7 @@ char vgl_file_cache_path[256];
 		p->is_fbo_float = is_fbo_float; \
 		p->blend_info.raw = blend_info.raw; \
 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE; \
-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
+		patch_fragment_program_gles(p->fshader->id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, VGL_ACTIVE_MSAA_MODE, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &p->fprog); \
 	} \
 	set_frag_program_variant();
 #else
@@ -254,7 +257,7 @@ char vgl_file_cache_path[256];
 	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float)) { \
 		p->is_fbo_float = is_fbo_float; \
 		p->blend_info.raw = blend_info.raw; \
-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
+		patch_fragment_program_gles(p->fshader->id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, VGL_ACTIVE_MSAA_MODE, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &p->fprog); \
 	} \
 	set_frag_program_variant();
 #endif
@@ -337,6 +340,14 @@ typedef struct {
 	void *vptr;
 	uniform_type type;
 	uint8_t sampler_index;
+	uint8_t param_type;
+#ifdef HAVE_ASYNC_SHADERS
+	uint8_t comp_count;
+	uint8_t mat_rows;
+	uint16_t gl_type;
+	uint16_t array_size;
+	char async_name[64];
+#endif
 } uniform;
 
 // Program status enum
@@ -424,6 +435,13 @@ typedef struct {
 	uint8_t validation; // Result of glValidateProgram (PROG_NOT_VALIDATED, PROG_VALIDATED, PROG_UBO_MISSING)
 	shader *public_vshader; // Attached shaders while vshader and fshader are a substituted pair (coordinate_pair_binary.inc)
 	shader *public_fshader;
+#endif
+	uint8_t texcoord_map[10];
+	GLboolean has_texcoord_remap;
+#ifdef HAVE_ASYNC_SHADERS
+	GLboolean async_unfinalized;
+	void *async_vshadow;
+	void *async_fshadow;
 #endif
 } program;
 #ifdef HAVE_POW1_VARIANT
@@ -647,7 +665,16 @@ static inline __attribute__((always_inline)) uniform *get_uniform_from_ptr(GLint
 #define get_uniform_from_ptr(ptr, offs) (-ptr)
 #endif
 
+#ifdef HAVE_ASYNC_SHADERS
+static void shd_async_cancel_shader(shader *s);
+static GLboolean shd_async_prepare_draw(program *p);
+static GLboolean shd_async_wait_program(program *p);
+#endif
+
 void release_shader(shader *s) {
+#ifdef HAVE_ASYNC_SHADERS
+	shd_async_cancel_shader(s);
+#endif
 	// Deallocating shader and unregistering it from sceGxmShaderPatcher
 	if (s->prog) {
 		vglVertexProgramCacheInvalidate(s->id);
@@ -1004,6 +1031,41 @@ void unserialize_shader(void *in, size_t sz, shader *s, GLboolean load_bindings)
 }
 
 #ifdef HAVE_SHADER_CACHE
+static GLboolean validate_and_unserialize_shader(void *buffer, size_t size, shader *s, GLboolean load_bindings) {
+	if (!buffer || size < sizeof(uint32_t))
+		return GL_FALSE;
+	uint32_t matrix_count;
+	vgl_fast_memcpy(&matrix_count, buffer, sizeof(matrix_count));
+	size_t offset = sizeof(matrix_count);
+	if (matrix_count > (size - offset) / sizeof(uint32_t))
+		return GL_FALSE;
+	offset += (size_t)matrix_count * sizeof(uint32_t);
+	if (load_bindings) {
+		if (sizeof(binds_map) > size - offset)
+			return GL_FALSE;
+		offset += sizeof(binds_map);
+	}
+#ifdef HAVE_GLSL_TEXTURE_SIZE
+	if (offset == size)
+		return GL_FALSE;
+	uint8_t sampler_count = ((uint8_t *)buffer)[offset++];
+	if (sampler_count > sizeof(s->sized_samplers) / sizeof(s->sized_samplers[0]) ||
+			sampler_count > (size - offset) / sizeof(glsl_samplers_info))
+		return GL_FALSE;
+	offset += (size_t)sampler_count * sizeof(glsl_samplers_info);
+#endif
+	if (offset == size)
+		return GL_FALSE;
+	for (uint32_t i = 0; i < matrix_count; ++i) {
+		uint32_t index;
+		vgl_fast_memcpy(&index, (uint8_t *)buffer + sizeof(uint32_t) * (i + 1), sizeof(index));
+		if (index >= (size - offset) / (4 * sizeof(uint32_t)))
+			return GL_FALSE;
+	}
+	unserialize_shader(buffer, size, s, load_bindings);
+	return GL_TRUE;
+}
+
 static GLboolean load_shader_cache(SceUID file, shader *s, GLboolean load_bindings) {
 	GLboolean loaded = GL_FALSE;
 	void *buffer = NULL;
@@ -1016,36 +1078,7 @@ static GLboolean load_shader_cache(SceUID file, shader *s, GLboolean load_bindin
 	buffer = vglMalloc(size);
 	if (!buffer || sceIoRead(file, buffer, size) != (int)size)
 		goto done;
-	uint32_t matrix_count;
-	vgl_fast_memcpy(&matrix_count, buffer, sizeof(matrix_count));
-	size_t offset = sizeof(matrix_count);
-	if (matrix_count > (size - offset) / sizeof(uint32_t))
-		goto done;
-	offset += (size_t)matrix_count * sizeof(uint32_t);
-	if (load_bindings) {
-		if (sizeof(binds_map) > size - offset)
-			goto done;
-		offset += sizeof(binds_map);
-	}
-#ifdef HAVE_GLSL_TEXTURE_SIZE
-	if (offset == size)
-		goto done;
-	uint8_t sampler_count = ((uint8_t *)buffer)[offset++];
-	if (sampler_count > sizeof(s->sized_samplers) / sizeof(s->sized_samplers[0]) ||
-			sampler_count > (size - offset) / sizeof(glsl_samplers_info))
-		goto done;
-	offset += (size_t)sampler_count * sizeof(glsl_samplers_info);
-#endif
-	if (offset == size)
-		goto done;
-	for (uint32_t i = 0; i < matrix_count; ++i) {
-		uint32_t index;
-		vgl_fast_memcpy(&index, (uint8_t *)buffer + sizeof(uint32_t) * (i + 1), sizeof(index));
-		if (index >= (size - offset) / (4 * sizeof(uint32_t)))
-			goto done;
-	}
-	unserialize_shader(buffer, size, s, load_bindings);
-	loaded = GL_TRUE;
+	loaded = validate_and_unserialize_shader(buffer, size, s, load_bindings);
 done:
 	sceIoClose(file);
 	if (buffer)
@@ -1054,12 +1087,20 @@ done:
 }
 #endif
 
+#ifdef HAVE_ASYNC_SHADERS
+static void shd_sync_ensure_init(void);
+static SceKernelLwMutexWork shd_shark_mutex;
+#endif
 #ifdef HAVE_SHADER_CACHE
 #define vgl_compile_shader(shd, sv) compile_shader(shd, sv, fname, fname_len)
 static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings, char *cache_fname, int fname_len) {
 #else
 #define vgl_compile_shader(shd, sv) compile_shader(shd, sv)
 static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings) {
+#endif
+#ifdef HAVE_ASYNC_SHADERS
+	shd_sync_ensure_init();
+	sceKernelLockLwMutex(&shd_shark_mutex, 1, NULL);
 #endif
 	// Compiling shader source
 	s->prog = shark_compile_shader_extended((const char *)s->source, &s->size, s->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
@@ -1106,9 +1147,23 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
 	shark_log = NULL;
 #endif
 	shark_clear_output();
+#ifdef HAVE_ASYNC_SHADERS
+	sceKernelUnlockLwMutex(&shd_shark_mutex, 1);
+#endif
 #ifdef HAVE_SHADER_CACHE
 	if (!s->prog)
 		return;
+#ifdef HAVE_SHADER_PACK
+	if (s->stage_hash && !s->unif_blk) {
+		size_t sz;
+		void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+		if (buf) {
+			shd_pack_append_with_alias(vgl_shader_cache_path, s->stage_hash, s->raw_hash, buf, (uint32_t)sz);
+			vgl_free(buf);
+		}
+		return;
+	}
+#endif
 	cache_fname[fname_len - 21] = 0;
 	sceIoMkdir(cache_fname, 0777);
 	cache_fname[fname_len - 21] = '/';
@@ -1147,6 +1202,10 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 	uint32_t draw_start = sceKernelGetProcessTimeLow();
 #endif
 	program *p = &progs[cur_program - 1];
+#ifdef HAVE_ASYNC_SHADERS
+	if (!shd_async_prepare_draw(p))
+		return;
+#endif
 
 	// Check if a blend info rebuild is required and upload fragment program
 	setup_frag_program();
@@ -1210,7 +1269,8 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 			uint8_t tex_type = p->vert_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
 			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
 #ifdef HAVE_TEX_CACHE
-			restore_tex_cache(tex);
+			if (tex->async_state || tex->last_frame == OBJ_CACHED)
+				vgl_tex_cache_restore(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
 			vgl_mark_tex_used(tex);
@@ -1233,7 +1293,11 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetVertexTexture(gxm_context, i, &tex->gxm_tex);
+#ifdef HAVE_TEX_CACHE
+			sceGxmSetVertexTexture(gxm_context, i, (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
+#else
+			sceGxmSetVertexTexture(gxm_context, i, (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
+#endif
 #ifndef SAMPLERS_SPEEDHACK
 		}
 #endif
@@ -1410,6 +1474,10 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 	uint32_t draw_start = sceKernelGetProcessTimeLow();
 #endif
 	program *p = &progs[cur_program - 1];
+#ifdef HAVE_ASYNC_SHADERS
+	if (!shd_async_prepare_draw(p))
+		return GL_FALSE;
+#endif
 
 	// Check if a blend info rebuild is required and upload fragment program
 	setup_frag_program();
@@ -1473,7 +1541,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 			uint8_t tex_type = p->vert_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
 			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
 #ifdef HAVE_TEX_CACHE
-			restore_tex_cache(tex);
+			if (tex->async_state || tex->last_frame == OBJ_CACHED)
+				vgl_tex_cache_restore(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
 			vgl_mark_tex_used(tex);
@@ -1496,7 +1565,11 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetVertexTexture(gxm_context, i, &tex->gxm_tex);
+#ifdef HAVE_TEX_CACHE
+			sceGxmSetVertexTexture(gxm_context, i, (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
+#else
+			sceGxmSetVertexTexture(gxm_context, i, (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
+#endif
 #ifndef SAMPLERS_SPEEDHACK
 		}
 #endif
@@ -1709,6 +1782,10 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 	uint32_t draw_start = sceKernelGetProcessTimeLow();
 #endif
 	program *p = &progs[cur_program - 1];
+#ifdef HAVE_ASYNC_SHADERS
+	if (!shd_async_prepare_draw(p))
+		return GL_FALSE;
+#endif
 
 	// Check if a blend info rebuild is required and upload fragment program
 	setup_frag_program();
@@ -1772,7 +1849,8 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			uint8_t tex_type = p->vert_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
 			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
 #ifdef HAVE_TEX_CACHE
-			restore_tex_cache(tex);
+			if (tex->async_state || tex->last_frame == OBJ_CACHED)
+				vgl_tex_cache_restore(tex);
 #endif
 #ifndef TEXTURES_SPEEDHACK
 			vgl_mark_tex_used(tex);
@@ -1795,7 +1873,11 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetVertexTexture(gxm_context, i, &tex->gxm_tex);
+#ifdef HAVE_TEX_CACHE
+			sceGxmSetVertexTexture(gxm_context, i, (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
+#else
+			sceGxmSetVertexTexture(gxm_context, i, (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
+#endif
 #ifndef SAMPLERS_SPEEDHACK
 		}
 #endif
@@ -2294,6 +2376,12 @@ void glGetShaderiv(GLuint handle, GLenum pname, GLint *params) {
 			*params = GL_TRUE;
 			break;
 		}
+#ifdef HAVE_ASYNC_SHADERS
+		if (s->async_state == 1) {
+			*params = GL_TRUE;
+			break;
+		}
+#endif
 		*params = s->prog ? GL_TRUE : GL_FALSE;
 		break;
 	case GL_DELETE_STATUS:
@@ -2326,8 +2414,8 @@ void glGetShaderInfoLog(GLuint handle, GLsizei maxLength, GLsizei *length, GLcha
 	GLsizei len = 0;
 #ifdef HAVE_SHARK_LOG
 	shader *s = shaders[handle - ML_SHADER_HANDLE_BASE - 1];
-	if (s->log) {
-		len = min(strlen(s->log), maxLength - 1);
+	if (s->log && maxLength > 0 && infoLog) {
+		len = (GLsizei)min(strlen(s->log), (size_t)(maxLength - 1));
 		vgl_fast_memcpy(infoLog, s->log, len);
 		infoLog[len] = 0;
 	}
@@ -2544,11 +2632,351 @@ static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_fl
 	if (!p->v_built || p->vblend_raw != blend_info.raw || p->v_is_fbo_float != is_fbo_float) {
 		p->vblend_raw = blend_info.raw;
 		p->v_is_fbo_float = is_fbo_float;
-		rebuild_frag_shader(p->fshader->variant_id, &p->vfprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
+		patch_fragment_program_gles(p->fshader->variant_id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, VGL_ACTIVE_MSAA_MODE, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &p->vfprog);
 		p->v_built = GL_TRUE;
 	}
 	vgl_pow1_stats[2]++;
 	return p->vfprog;
+}
+#endif
+
+static void apply_deferred_attrib_map(program *p) {
+	if (!p->glsl_attr_map)
+		return;
+	for (int i = 0; i < p->num_glsl_attr; i++) {
+		const SceGxmProgramParameter *param = sceGxmProgramFindParameterByName(p->vshader->prog, p->glsl_attr_map[i].name);
+		if (!param || sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE)
+			continue;
+		uint32_t attr_index = sceGxmProgramParameterGetResourceIndex(param);
+		uint32_t idx = p->glsl_attr_map[i].idx;
+		for (uint32_t k = 0; k < p->attr_highest_idx; k++) {
+			if (p->attr[k].regIndex == attr_index) {
+				p->attr[k].regIndex = p->attr[idx].regIndex;
+				break;
+			}
+		}
+		p->attr[idx].regIndex = attr_index;
+		if (p->attr_highest_idx <= idx)
+			p->attr_highest_idx = idx + 1;
+	}
+	vgl_free(p->glsl_attr_map);
+	p->glsl_attr_map = NULL;
+	p->num_glsl_attr = 0;
+}
+
+#ifdef HAVE_ASYNC_SHADERS
+#include "utils/shader_async.inc"
+
+static void shd_async_bind_stage_uniforms_inplace(
+	const SceGxmProgram *prog,
+	void *real_buf,
+	uniform *unifs, uint32_t unif_count,
+	uniform **texunits, uint8_t *max_texunit,
+	uniform *other_unifs, uint32_t other_count,
+	GLboolean is_vertex,
+	shader *shd) {
+	for (uint32_t i = 0; i < unif_count; i++) {
+		uniform *u = &unifs[i];
+		const SceGxmProgramParameter *param = sceGxmProgramFindParameterByName(prog, u->async_name);
+		if (!param && u->array_size > 1) {
+			char arr_name[72];
+			snprintf(arr_name, sizeof(arr_name), "%s[0]", u->async_name);
+			param = sceGxmProgramFindParameterByName(prog, arr_name);
+		}
+		if (!param) {
+			u->ptr = NULL;
+			u->vptr = NULL;
+			u->fptr = NULL;
+			continue;
+		}
+		SceGxmParameterCategory cat = sceGxmProgramParameterGetCategory(param);
+		if (cat == SCE_GXM_PARAMETER_CATEGORY_SAMPLER) {
+			uint8_t texunit_idx = sceGxmProgramParameterGetResourceIndex(param) + 1;
+			if (*max_texunit < texunit_idx)
+				*max_texunit = texunit_idx;
+			u->ptr = param;
+			u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
+			u->param_type = SCE_GXM_PARAMETER_TYPE_S32;
+			/* Preserve u->sampler_index set by glUniform1i prior to finalization! */
+			texunits[texunit_idx - 1] = u;
+		} else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && sceGxmProgramParameterGetContainerIndex(param) == UBOS_NUM) {
+			void *old_ptr = is_vertex ? u->vptr : u->fptr;
+			uint8_t old_type = u->param_type;
+			SceGxmParameterType dst_type = sceGxmProgramParameterGetType(param);
+			void *new_ptr = (uint8_t *)real_buf + sceGxmProgramParameterGetResourceIndex(param) * 4;
+			if (old_ptr && real_buf) {
+				uint32_t comp = sceGxmProgramParameterGetComponentCount(param);
+				uint32_t arr = sceGxmProgramParameterGetArraySize(param);
+				if (comp >= 1 && comp <= 4 && arr >= 1) {
+					uint32_t max_words = shd_decl_word_count(u->comp_count, u->mat_rows, u->array_size);
+					uint32_t rows = arr;
+					if (rows * comp > max_words)
+						rows = max_words / comp;
+					if (rows > 0)
+						vglSetUniformData(new_ptr, dst_type, 0, rows, comp, old_ptr, (SceGxmParameterType)old_type);
+				}
+			}
+			u->ptr = param;
+			u->type = UNIFORM_DATA;
+			u->param_type = (uint8_t)dst_type;
+			if (is_vertex) {
+				u->vptr = new_ptr;
+				u->fptr = NULL;
+				if (other_unifs && other_count) {
+					for (uint32_t k = 0; k < other_count; k++) {
+						if (other_unifs[k].ptr && !strcmp(u->async_name, other_unifs[k].async_name)) {
+							u->fptr = other_unifs[k].fptr;
+							if (old_ptr && u->fptr) {
+								const SceGxmProgramParameter *fp = other_unifs[k].ptr;
+								uint32_t comp = sceGxmProgramParameterGetComponentCount(fp);
+								uint32_t arr = sceGxmProgramParameterGetArraySize(fp);
+								uint32_t max_words = shd_decl_word_count(u->comp_count, u->mat_rows, u->array_size);
+								uint32_t rows = (arr * comp > max_words && comp) ? (max_words / comp) : arr;
+								if (comp >= 1 && comp <= 4 && rows > 0)
+									vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(fp), 0, rows, comp, old_ptr, (SceGxmParameterType)old_type);
+							}
+							break;
+						}
+					}
+				}
+			} else {
+				u->fptr = new_ptr;
+				u->vptr = NULL;
+			}
+		} else {
+			u->ptr = NULL;
+			u->vptr = NULL;
+			u->fptr = NULL;
+		}
+	}
+	(void)shd;
+}
+
+#ifdef HAVE_BIOSHOCK_RENDERER
+static GLboolean ml_bioshock_bone_buffer_metadata(shader *s);
+#endif
+
+static GLboolean shd_async_finalize_program(program *p) {
+	if (!p || !p->async_unfinalized)
+		return GL_TRUE;
+	if (!p->vshader || !p->fshader || !p->vshader->prog || !p->fshader->prog)
+		return GL_FALSE;
+
+	unsigned water_family = 0;
+#ifdef HAVE_BIOSHOCK_RENDERER
+	p->status = PROG_UNLINKED;
+	water_family = coordinate_pair_prepare(p);
+	p->status = PROG_LINKED;
+	if (!ml_bioshock_bone_buffer_metadata(p->vshader)) {
+		coordinate_pair_release(p);
+		return GL_FALSE;
+	}
+#endif
+
+	/* Allocate real default uniform buffers */
+	if (p->vshader->unif_buf_size)
+		p->unif_vbuffer = vglCalloc(1, p->vshader->unif_buf_size);
+	if (p->fshader->unif_buf_size)
+		p->unif_fbuffer = vglCalloc(1, p->fshader->unif_buf_size);
+
+	for (uint32_t i = 0; i < TEXTURE_IMAGE_UNITS_NUM; i++) {
+		p->frag_texunits[i] = NULL;
+		p->vert_texunits[i] = NULL;
+	}
+	p->max_frag_texunit_idx = 0;
+	p->max_vert_texunit_idx = 0;
+
+	/* Bind uniforms IN PLACE so cached -((GLint)&j[i]) locations never move */
+	if (p->frag_uniforms_num) {
+		shd_async_bind_stage_uniforms_inplace(
+			p->fshader->prog, p->unif_fbuffer,
+			p->frag_uniforms, p->frag_uniforms_num,
+			p->frag_texunits, &p->max_frag_texunit_idx,
+			NULL, 0, GL_FALSE, p->fshader);
+	}
+	if (p->vert_uniforms_num) {
+		shd_async_bind_stage_uniforms_inplace(
+			p->vshader->prog, p->unif_vbuffer,
+			p->vert_uniforms, p->vert_uniforms_num,
+			p->vert_texunits, &p->max_vert_texunit_idx,
+			p->frag_uniforms, p->frag_uniforms_num, GL_TRUE, p->vshader);
+	}
+
+	if (p->async_vshadow) { vgl_free(p->async_vshadow); p->async_vshadow = NULL; }
+	if (p->async_fshadow) { vgl_free(p->async_fshadow); p->async_fshadow = NULL; }
+
+	/* Resolve real GXM vertex attribute regIndex at exact pre-assigned GLuint locations */
+	for (uint32_t j = 0; j < VERTEX_ATTRIBS_NUM; j++)
+		p->attr[j].regIndex = 0xDEAD;
+	p->attr_highest_idx = 0;
+	p->attr_num = 0;
+	{
+		uint32_t cnt = sceGxmProgramGetParameterCount(p->vshader->prog);
+		uint32_t *ptr = vglProgramGetParameterBase(p->vshader->prog);
+		for (uint32_t i = 0; i < cnt; i++) {
+			SceGxmProgramParameter *param = (SceGxmProgramParameter *)ptr;
+			if (sceGxmProgramParameterGetCategory(param) == SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE) {
+				p->attr_num++;
+				p->attr[p->attr_highest_idx++].regIndex = sceGxmProgramParameterGetResourceIndex(param);
+			}
+			ptr += 4;
+		}
+	}
+	apply_deferred_attrib_map(p);
+
+	p->has_unaligned_attrs = GL_FALSE;
+	for (uint32_t i = 0; i < p->attr_num; i++) {
+		p->attr_map[i] = (uint8_t)i;
+		if (p->attr[i].regIndex == 0xDEAD) {
+			p->has_unaligned_attrs = GL_TRUE;
+			break;
+		}
+	}
+	if (p->has_unaligned_attrs) {
+		int j = 0;
+		for (uint32_t i = 0; i < p->attr_highest_idx; i++) {
+			if (p->attr[i].regIndex != 0xDEAD)
+				p->attr_map[j++] = (uint8_t)i;
+		}
+	}
+#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+	p->vertex_layout_version = ++vertex_program_layout_current_ver;
+#endif
+#ifdef HAVE_CLUSTER_CULL
+	p->io_cull = 0;
+#endif
+#ifdef HAVE_POW1_VARIANT
+	p->env_word = -2;
+	p->v_built = GL_FALSE;
+#endif
+	p->has_texcoord_remap = water_family ? GL_FALSE : shd_build_texcoord_map(&p->vshader->semantics, &p->fshader->semantics, p->texcoord_map);
+	p->async_unfinalized = GL_FALSE;
+	dirty_shader_vert_unifs = GL_TRUE;
+	dirty_shader_frag_unifs = GL_TRUE;
+	return GL_TRUE;
+}
+
+/* Drain finished worker jobs on the GL thread and finalize ready async programs immediately. */
+static void shd_async_drain_finished(void) {
+	if (!shd_sync_inited || !shaders)
+		return;
+	int consumed = 0;
+	for (;;) {
+		int ready_idx = -1;
+		uint16_t slot = 0;
+		uint32_t gen = 0;
+		sceKernelLockLwMutex(&shd_q_mutex, 1, NULL);
+		for (int i = 0; i < (int)SHD_ASYNC_MAX_JOBS; i++) {
+			if (shd_jobs[i].state == 3) {
+				ready_idx = i;
+				slot = shd_jobs[i].shader_slot;
+				gen = shd_jobs[i].gen;
+				break;
+			}
+		}
+		if (ready_idx < 0) {
+			sceKernelUnlockLwMutex(&shd_q_mutex, 1);
+			break;
+		}
+		shader *sh = (slot < MAX_CUSTOM_SHADERS) ? shaders[slot] : NULL;
+		if (!sh || sh->async_state != 1 || sh->async_gen != gen) {
+			/* Orphaned/stale finished job: reclaim its buffers directly */
+			shd_free_job_payloads(&shd_jobs[ready_idx]);
+			shd_jobs[ready_idx].state = 0;
+			sceKernelUnlockLwMutex(&shd_q_mutex, 1);
+			continue;
+		}
+		sceKernelUnlockLwMutex(&shd_q_mutex, 1);
+		shd_async_consume_shader(sh, GL_FALSE);
+		consumed++;
+	}
+	if (consumed > 0 && progs) {
+		for (uint32_t i = 0; i < MAX_CUSTOM_PROGRAMS; i++) {
+			program *p = &progs[i];
+			if (p->status == PROG_LINKED && p->async_unfinalized &&
+			    p->vshader && p->fshader && p->vshader->prog && p->fshader->prog) {
+				shd_async_finalize_program(p);
+			}
+		}
+	}
+}
+
+static GLboolean shd_async_wait_program(program *p) {
+	if (!p || !p->async_unfinalized)
+		return p && p->vshader && p->fshader && p->vshader->prog && p->fshader->prog;
+	if (p->vshader && p->vshader->async_state == 1)
+		shd_async_consume_shader(p->vshader, GL_TRUE);
+	if (p->fshader && p->fshader->async_state == 1)
+		shd_async_consume_shader(p->fshader, GL_TRUE);
+	return shd_async_finalize_program(p);
+}
+
+static GLboolean shd_async_prepare_draw(program *p) {
+	if (__builtin_expect(!p->async_unfinalized, 1))
+		return GL_TRUE;
+	if (p->vshader && p->vshader->async_state == 1)
+		shd_async_consume_shader(p->vshader, GL_FALSE);
+	if (p->fshader && p->fshader->async_state == 1)
+		shd_async_consume_shader(p->fshader, GL_FALSE);
+	if (p->vshader && p->fshader && p->vshader->prog && p->fshader->prog)
+		return shd_async_finalize_program(p);
+	/* Mode 1 (BioShock default, zero pop-in) or offscreen FBO in Mode 2: wait & finalize. */
+	if (vgl_shader_async_mode <= 1 || active_write_fb != NULL)
+		return shd_async_wait_program(p);
+	/* Mode 2 on main display: promote to front of worker queue and skip unready draw. */
+	shd_async_promote_shader(p->vshader);
+	shd_async_promote_shader(p->fshader);
+	return GL_FALSE;
+}
+
+void shd_async_frame_step(uint32_t max_finalize) {
+	if (!progs || vgl_shader_async_mode < 2)
+		return;
+	uint32_t done = 0;
+	for (uint32_t i = 0; i < MAX_CUSTOM_PROGRAMS && done < max_finalize; i++) {
+		program *p = &progs[i];
+		if (p->status != PROG_LINKED || !p->async_unfinalized)
+			continue;
+		if (p->vshader && p->vshader->async_state == 1)
+			shd_async_consume_shader(p->vshader, GL_FALSE);
+		if (p->fshader && p->fshader->async_state == 1)
+			shd_async_consume_shader(p->fshader, GL_FALSE);
+		if (p->vshader && p->fshader && p->vshader->prog && p->fshader->prog) {
+			shd_async_finalize_program(p);
+			done++;
+		}
+	}
+}
+#endif /* HAVE_ASYNC_SHADERS */
+
+#if defined(HAVE_SHADER_CACHE) && defined(HAVE_SHADER_PACK)
+static GLboolean shd_pack_try_load_stage(uint64_t hash, shader *s, GLboolean load_bindings) {
+	void *buf = NULL;
+	size_t sz = 0;
+	if (!shd_pack_read_alloc(vgl_shader_cache_path, hash, &buf, &sz))
+		return GL_FALSE;
+	GLboolean ok = validate_and_unserialize_shader(buf, sz, s, load_bindings);
+	vgl_free(buf);
+#ifdef HAVE_POW1_VARIANT
+	if (ok && s->type == GL_FRAGMENT_SHADER && s->variant_state == 0) {
+		void *pbuf = NULL;
+		size_t psz = 0;
+		if (shd_pack_read_alloc(vgl_shader_cache_path, hash ^ SHD_STAGE_SALT_POW1, &pbuf, &psz)) {
+			if (psz == sizeof(uint32_t) && *(uint32_t *)pbuf == SHD_POW1_NONE_MAGIC) {
+				vgl_free(pbuf);
+				s->variant_state = -1;
+			} else if (psz > 0 && psz < 0x100000) {
+				pow1_variant_register(s, (SceGxmProgram *)pbuf);
+			} else {
+				vgl_free(pbuf);
+				s->variant_state = -1;
+			}
+		} else {
+			s->variant_state = -1;
+		}
+	}
+#endif
+	return ok;
 }
 #endif
 
@@ -2588,6 +3016,15 @@ void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, c
 
 	s->source[size] = 0;
 	s->size = size;
+	s->is_preprocessed = GL_FALSE;
+#if defined(HAVE_SHADER_PACK) || defined(HAVE_ASYNC_SHADERS)
+	s->stage_hash = 0;
+	s->raw_hash = 0;
+#endif
+#ifdef HAVE_ASYNC_SHADERS
+	s->async_state = 0;
+	s->sync_link = 0;
+#endif
 #ifdef HAVE_BIOSHOCK_RENDERER
 	// The loader may replace a known source in place; the shader cache hashes the result
 	s->size = ml_aggregate_shader_source(s->source, s->size, s->type);
@@ -2606,6 +3043,93 @@ void glShaderBinary(GLsizei count, const GLuint *handles, GLenum binaryFormat, c
 	unserialize_shader((void *)binary, length, s, GL_FALSE);
 }
 
+#if defined(HAVE_SHADER_PACK) || defined(HAVE_ASYNC_SHADERS)
+/* 16-slot ring memo of preprocessed GLSL (~75 KiB max) to skip redundant C++ preprocessing
+ * when consecutive material pairs share the same 75 KB raw VS/FS during cold LoadMap. */
+#define SHD_PP_MEMO_SLOTS 16u
+typedef struct {
+	uint64_t raw_hash;
+	char *pp_src;
+	uint32_t pp_size;
+} shd_pp_memo_entry;
+static shd_pp_memo_entry shd_pp_memo[SHD_PP_MEMO_SLOTS];
+static uint32_t shd_pp_memo_next = 0;
+
+static GLboolean shd_pp_memo_lookup(shader *s) {
+	if (!s || !s->raw_hash)
+		return GL_FALSE;
+	for (uint32_t i = 0; i < SHD_PP_MEMO_SLOTS; i++) {
+		if (shd_pp_memo[i].raw_hash == s->raw_hash && shd_pp_memo[i].pp_src) {
+			char *copy = (char *)vglMalloc(shd_pp_memo[i].pp_size + 1);
+			if (!copy)
+				return GL_FALSE;
+			vgl_fast_memcpy(copy, shd_pp_memo[i].pp_src, shd_pp_memo[i].pp_size + 1);
+			vgl_free(s->source);
+			s->source = copy;
+			s->size = shd_pp_memo[i].pp_size;
+			s->is_preprocessed = GL_TRUE;
+			return GL_TRUE;
+		}
+	}
+	return GL_FALSE;
+}
+
+static void shd_pp_memo_store(uint64_t raw_hash, const char *pp_src, uint32_t pp_size) {
+	if (!raw_hash || !pp_src || pp_size == 0 || pp_size > 16384u)
+		return;
+	for (uint32_t i = 0; i < SHD_PP_MEMO_SLOTS; i++) {
+		if (shd_pp_memo[i].raw_hash == raw_hash && shd_pp_memo[i].pp_src)
+			return;
+	}
+	char *copy = (char *)malloc(pp_size + 1);
+	if (!copy)
+		return;
+	memcpy(copy, pp_src, pp_size + 1);
+	uint32_t idx = shd_pp_memo_next++ & (SHD_PP_MEMO_SLOTS - 1u);
+	if (shd_pp_memo[idx].pp_src)
+		free(shd_pp_memo[idx].pp_src);
+	shd_pp_memo[idx].raw_hash = raw_hash;
+	shd_pp_memo[idx].pp_src = copy;
+	shd_pp_memo[idx].pp_size = pp_size;
+}
+
+static GLboolean shd_clone_compiled_stage(shader *dst, const shader *src) {
+	if (!dst || !src || !src->prog || src->unif_blk)
+		return GL_FALSE;
+#ifdef HAVE_POW1_VARIANT
+	if (src->type == GL_FRAGMENT_SHADER && src->variant_state == 0)
+		return GL_FALSE;
+#endif
+	size_t sz = 0;
+	void *buf = serialize_shader(NULL, &sz, (shader *)src, GL_TRUE);
+	if (!buf)
+		return GL_FALSE;
+	unserialize_shader(buf, sz, dst, GL_TRUE);
+	vgl_free(buf);
+	if (!dst->prog)
+		return GL_FALSE;
+#ifdef HAVE_POW1_VARIANT
+	if (src->type == GL_FRAGMENT_SHADER) {
+		if (src->variant_prog && src->variant_state > 0) {
+			uint32_t psz = sceGxmProgramGetSize(src->variant_prog);
+			SceGxmProgram *p1 = psz ? (SceGxmProgram *)vglMalloc(psz) : NULL;
+			if (p1) {
+				vgl_fast_memcpy(p1, src->variant_prog, psz);
+				pow1_variant_register(dst, p1);
+			} else {
+				dst->variant_state = -1;
+			}
+		} else {
+			dst->variant_state = -1;
+		}
+	}
+#endif
+	dst->stage_hash = src->stage_hash;
+	dst->is_glsl = GL_FALSE;
+	return GL_TRUE;
+}
+#endif
+
 void glCompileShader(GLuint handle) {
 	THREAD_SAFE()
 
@@ -2619,7 +3143,154 @@ void glCompileShader(GLuint handle) {
 	
 	// Grabbing passed shader
 	shader *s = shaders[handle - ML_SHADER_HANDLE_BASE - 1];
-	
+
+#ifdef HAVE_ASYNC_SHADERS
+	shd_async_drain_finished();
+#endif
+
+#if defined(HAVE_SHADER_PACK) || defined(HAVE_ASYNC_SHADERS)
+	if (s->is_glsl && s->source && glsl_sema_mode == VGL_MODE_POSTPONED && glsl_custom_bindings_num == 0 && vgl_create_frag_gles != NULL) {
+#ifdef HAVE_ASYNC_SHADERS
+		shd_async_load_config();
+#endif
+		/* Compute raw source hash BEFORE C++ preprocessing (5 us) so warm boots
+		 * and duplicate stages skip the ~380 ms C++ preprocessor completely! */
+		s->raw_hash = shd_compute_raw_stage_hash(s);
+#if defined(HAVE_SHADER_CACHE) && defined(HAVE_SHADER_PACK)
+		if (shd_pack_try_load_stage(s->raw_hash, s, GL_TRUE)) {
+#ifdef HAVE_ASYNC_SHADERS
+			s->sync_link = (s->unif_blk != NULL || shd_prog_needs_sync_link(s->prog)) ? 1 : 0;
+#endif
+			s->is_glsl = GL_FALSE;
+			return;
+		}
+#endif
+		/* Same-session duplicate raw stage already compiled in RAM */
+		for (GLuint i = 0; i < MAX_CUSTOM_SHADERS; i++) {
+			shader *other = shaders[i];
+			if (other && other != s && other->type == s->type && other->raw_hash == s->raw_hash && other->prog && !other->unif_blk) {
+				if (shd_clone_compiled_stage(s, other)) {
+#ifdef HAVE_ASYNC_SHADERS
+					s->sync_link = (other->sync_link || shd_prog_needs_sync_link(s->prog)) ? 1 : 0;
+#endif
+					return;
+				}
+				break;
+			}
+		}
+
+		/* Check 16-slot preprocessed GLSL ring memo before running C++ preprocessor */
+		if (!s->is_preprocessed && !shd_pp_memo_lookup(s)) {
+			if (!glsl_preprocess_shader(s))
+				return;
+			shd_pp_memo_store(s->raw_hash, s->source, s->size);
+		}
+
+		s->stage_hash = shd_compute_stage_hash(s);
+#if defined(HAVE_SHADER_CACHE) && defined(HAVE_SHADER_PACK)
+		if (shd_pack_try_load_stage(s->stage_hash, s, GL_TRUE)) {
+#ifdef HAVE_ASYNC_SHADERS
+			s->sync_link = (s->unif_blk != NULL || shd_prog_needs_sync_link(s->prog)) ? 1 : 0;
+#endif
+			uint64_t w = shd_pack_lookup_where(vgl_shader_cache_path, s->stage_hash);
+			if (w && s->raw_hash)
+				shd_pack_alias(vgl_shader_cache_path, s->raw_hash, w);
+#ifdef HAVE_POW1_VARIANT
+			if (s->type == GL_FRAGMENT_SHADER && s->raw_hash) {
+				uint64_t pw = shd_pack_lookup_where(vgl_shader_cache_path, s->stage_hash ^ SHD_STAGE_SALT_POW1);
+				if (pw)
+					shd_pack_alias(vgl_shader_cache_path, s->raw_hash ^ SHD_STAGE_SALT_POW1, pw);
+			}
+#endif
+			s->is_glsl = GL_FALSE;
+			return;
+		}
+#endif
+#ifdef HAVE_ASYNC_SHADERS
+		static shd_decl_info decls;
+		if (vgl_shader_async_mode > 0) {
+			shd_parse_preprocessed_decls(s->source, s->type, &decls);
+			s->sync_link = decls.needs_sync_link;
+		} else {
+			memset(&decls, 0, sizeof(decls));
+			s->sync_link = 1;
+		}
+#endif
+		/* Translate this stage independently (TEXCOORD0..9 remapped via SceGxmInternalForGles at link). */
+		binds_map saved_map = glsl_bindings_map;
+		GLboolean saved_first = glsl_is_first_shader;
+		GLenum saved_mode = glsl_sema_mode;
+		vgl_memset(&glsl_bindings_map, 0, sizeof(glsl_bindings_map));
+		glsl_is_first_shader = GL_TRUE;
+		glsl_sema_mode = VGL_MODE_SHADER_PAIR;
+		GLboolean ok = glsl_translator_process(s);
+		glsl_bindings_map = saved_map;
+		glsl_is_first_shader = saved_first;
+		glsl_sema_mode = saved_mode;
+		if (!ok)
+			return;
+
+		char *pow1_text = NULL;
+#ifdef HAVE_POW1_VARIANT
+		if (s->type == GL_FRAGMENT_SHADER)
+			pow1_text = pow1_variant_text(s);
+#endif
+#ifdef HAVE_ASYNC_SHADERS
+		if (vgl_shader_async_mode > 0 && !s->sync_link) {
+			if (shd_async_enqueue(s, pow1_text, &decls))
+				return;
+		}
+#endif
+		/* Synchronous stage compile (Mode 0, sync_link water/UBO shader, or worker queue full) */
+#ifdef HAVE_SHADER_CACHE
+		char fname[256];
+		int fname_len = sprintf(fname, "%s/%s/%02X/%016llX.gxp", vgl_shader_cache_path, s->type == GL_VERTEX_SHADER ? "v" : "f", (unsigned)(s->stage_hash >> 56), s->stage_hash);
+#endif
+		vgl_compile_shader(s, GL_TRUE);
+#ifdef HAVE_POW1_VARIANT
+		if (pow1_text) {
+			uint32_t psz = (uint32_t)strlen(pow1_text);
+#ifdef HAVE_ASYNC_SHADERS
+			shd_sync_ensure_init();
+			sceKernelLockLwMutex(&shd_shark_mutex, 1, NULL);
+#endif
+			const SceGxmProgram *pcomp = s->prog ? shark_compile_shader_extended(pow1_text, &psz, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint) : NULL;
+			vgl_free(pow1_text);
+			SceGxmProgram *pcopy = (pcomp && psz > 0) ? (SceGxmProgram *)vglMalloc(psz) : NULL;
+			if (pcopy)
+				vgl_fast_memcpy(pcopy, pcomp, psz);
+			shark_clear_output();
+#ifdef HAVE_ASYNC_SHADERS
+			sceKernelUnlockLwMutex(&shd_shark_mutex, 1);
+#endif
+			int pok = pcopy && pow1_variant_register(s, pcopy);
+#if defined(HAVE_SHADER_CACHE) && defined(HAVE_SHADER_PACK)
+			uint64_t pow1_alias = s->raw_hash ? (s->raw_hash ^ SHD_STAGE_SALT_POW1) : 0;
+			if (pok && s->stage_hash) {
+				shd_pack_append_with_alias(vgl_shader_cache_path, s->stage_hash ^ SHD_STAGE_SALT_POW1, pow1_alias, pcopy, psz);
+			} else if (s->stage_hash) {
+				uint32_t sentinel = SHD_POW1_NONE_MAGIC;
+				shd_pack_append_with_alias(vgl_shader_cache_path, s->stage_hash ^ SHD_STAGE_SALT_POW1, pow1_alias, &sentinel, sizeof(sentinel));
+			}
+#endif
+		} else if (s->variant_state < 0 && s->stage_hash) {
+#if defined(HAVE_SHADER_CACHE) && defined(HAVE_SHADER_PACK)
+			uint64_t pow1_alias = s->raw_hash ? (s->raw_hash ^ SHD_STAGE_SALT_POW1) : 0;
+			uint32_t sentinel = SHD_POW1_NONE_MAGIC;
+			shd_pack_append_with_alias(vgl_shader_cache_path, s->stage_hash ^ SHD_STAGE_SALT_POW1, pow1_alias, &sentinel, sizeof(sentinel));
+#endif
+		}
+#endif
+		return;
+	}
+#endif
+
+	// Preprocess GLSL upfront (shrinks 75 KB megashaders to ~4.7 KB immediately)
+	if (s->is_glsl) {
+		if (!glsl_preprocess_shader(s))
+			return;
+	}
+
 	// If we use VGL_MODE_POSTPONED, we compile shaders in glLinkProgram
 	if (s->is_glsl && glsl_sema_mode == VGL_MODE_POSTPONED)
 		return;
@@ -2719,6 +3390,10 @@ void glValidateProgram(GLuint name) {
         SET_GL_ERROR(GL_INVALID_VALUE)
     }
     program *p = &progs[name - 1];
+#ifdef HAVE_ASYNC_SHADERS
+    if (p->async_unfinalized)
+        shd_async_wait_program(p);
+#endif
     p->validation = p->status != PROG_LINKED ? PROG_NOT_VALIDATED :
         (program_uniform_buffers_ready(p) ? PROG_VALIDATED : PROG_UBO_MISSING);
 #else
@@ -2788,6 +3463,15 @@ GLuint glCreateProgram(void) {
 			progs[i].num_glsl_attr = 0;
 			progs[i].glsl_attr_map = NULL;
 			progs[i].is_fbo_float = 0xFF;
+			progs[i].has_texcoord_remap = GL_FALSE;
+			for (j = 0; j < 10; j++) {
+				progs[i].texcoord_map[j] = (uint8_t)j;
+			}
+#ifdef HAVE_ASYNC_SHADERS
+			progs[i].async_unfinalized = GL_FALSE;
+			progs[i].async_vshadow = NULL;
+			progs[i].async_fshadow = NULL;
+#endif
 #ifdef HAVE_ACCURATE_MSAA
 			progs[i].msaa_mode = VGL_ACTIVE_MSAA_MODE;
 #endif
@@ -2823,6 +3507,10 @@ void glGetProgramBinary(GLuint prog, GLsizei bufSize, GLsizei *length, GLenum *b
 
 	// Grabbing passed program
 	program *p = &progs[prog - 1];
+#ifdef HAVE_ASYNC_SHADERS
+	if (p->async_unfinalized)
+		shd_async_wait_program(p);
+#endif
 
 	// Saving info related to bound attributes locations
 	GLuint *b = (GLuint *)binary;
@@ -2904,6 +3592,17 @@ void glDeleteProgram(GLuint prog) {
 		if (p->glsl_attr_map) {
 			vgl_free(p->glsl_attr_map);
 		}
+#ifdef HAVE_ASYNC_SHADERS
+		if (p->async_vshadow) {
+			vgl_free(p->async_vshadow);
+			p->async_vshadow = NULL;
+		}
+		if (p->async_fshadow) {
+			vgl_free(p->async_fshadow);
+			p->async_fshadow = NULL;
+		}
+		p->async_unfinalized = GL_FALSE;
+#endif
 
 #ifdef HAVE_BIOSHOCK_RENDERER
 		coordinate_pair_release(p);
@@ -2987,6 +3686,10 @@ void glGetProgramiv(GLuint progr, GLenum pname, GLint *params) {
 		break;
 #endif
 	case GL_PROGRAM_BINARY_LENGTH:
+#ifdef HAVE_ASYNC_SHADERS
+		if (p->async_unfinalized)
+			shd_async_wait_program(p);
+#endif
 		*params = serialized_shader_size(attached_vshader(p), GL_FALSE, &dummy) + serialized_shader_size(attached_fshader(p), GL_FALSE, &dummy) + sizeof(GLuint) * 3 + sizeof(SceGxmVertexAttribute) * VERTEX_ATTRIBS_NUM;
 		break;
 	case GL_ATTACHED_SHADERS:
@@ -2998,12 +3701,38 @@ void glGetProgramiv(GLuint progr, GLenum pname, GLint *params) {
 	case GL_ACTIVE_UNIFORM_MAX_LENGTH:
 		i = 0;
 		for (int j = 0; j < p->vert_uniforms_num; j++) {
-			int len = strlen(sceGxmProgramParameterGetName(p->vert_uniforms[j].ptr)) + 1;
+#ifdef HAVE_ASYNC_SHADERS
+			const char *un = p->vert_uniforms[j].ptr ? sceGxmProgramParameterGetName(p->vert_uniforms[j].ptr) : p->vert_uniforms[j].async_name;
+			GLint arr_sz = p->vert_uniforms[j].ptr ? (GLint)sceGxmProgramParameterGetArraySize(p->vert_uniforms[j].ptr) : (GLint)p->vert_uniforms[j].array_size;
+#else
+			const char *un = sceGxmProgramParameterGetName(p->vert_uniforms[j].ptr);
+			GLint arr_sz = (GLint)sceGxmProgramParameterGetArraySize(p->vert_uniforms[j].ptr);
+#endif
+			int len = (int)strlen(un) + 1;
+#ifdef HAVE_UNIFORM_ARRAY_NAMES
+			if (arr_sz > 1 && !strchr(un, '['))
+				len += 3;
+#else
+			(void)arr_sz;
+#endif
 			if (len > i)
 				i = len;
 		}
 		for (int j = 0; j < p->frag_uniforms_num; j++) {
-			int len = strlen(sceGxmProgramParameterGetName(p->frag_uniforms[j].ptr)) + 1;
+#ifdef HAVE_ASYNC_SHADERS
+			const char *un = p->frag_uniforms[j].ptr ? sceGxmProgramParameterGetName(p->frag_uniforms[j].ptr) : p->frag_uniforms[j].async_name;
+			GLint arr_sz = p->frag_uniforms[j].ptr ? (GLint)sceGxmProgramParameterGetArraySize(p->frag_uniforms[j].ptr) : (GLint)p->frag_uniforms[j].array_size;
+#else
+			const char *un = sceGxmProgramParameterGetName(p->frag_uniforms[j].ptr);
+			GLint arr_sz = (GLint)sceGxmProgramParameterGetArraySize(p->frag_uniforms[j].ptr);
+#endif
+			int len = (int)strlen(un) + 1;
+#ifdef HAVE_UNIFORM_ARRAY_NAMES
+			if (arr_sz > 1 && !strchr(un, '['))
+				len += 3;
+#else
+			(void)arr_sz;
+#endif
 			if (len > i)
 				i = len;
 		}
@@ -3011,6 +3740,20 @@ void glGetProgramiv(GLuint progr, GLenum pname, GLint *params) {
 		break;
 	case GL_ACTIVE_ATTRIBUTE_MAX_LENGTH:
 		i = 0;
+#ifdef HAVE_ASYNC_SHADERS
+		if (p->async_unfinalized && p->vshader && !p->vshader->prog) {
+			static shd_decl_info di_buf;
+			if (shd_get_stage_decls(p->vshader, &di_buf)) {
+				for (uint8_t k = 0; k < di_buf.attrib_count; k++) {
+					int len = strlen(di_buf.attribs[k].name) + 1;
+					if (len > i)
+						i = len;
+				}
+			}
+			*params = i;
+			break;
+		}
+#endif
 		cnt = sceGxmProgramGetParameterCount(p->vshader->prog);
 		uint32_t *ptr = vglProgramGetParameterBase(p->vshader->prog);
 		while (cnt--) {
@@ -3054,6 +3797,136 @@ void glLinkProgram(GLuint progr) {
 	p->validation = PROG_NOT_VALIDATED;
 #endif
     if (!p->vshader || !p->fshader || p->vertex_detached || p->fragment_detached) return;
+#ifdef HAVE_ASYNC_SHADERS
+	/* Drain finished worker jobs continuously so shd_jobs[] never clogs during LoadMap. */
+	shd_async_drain_finished();
+	/* Poll or wait for any asynchronously compiling stages. */
+	if (p->vshader->async_state == 1 || p->fshader->async_state == 1) {
+		static shd_decl_info vd_buf, fd_buf;
+		GLboolean have_decls = (vgl_shader_async_mode > 0) &&
+		                       shd_get_stage_decls(p->vshader, &vd_buf) &&
+		                       shd_get_stage_decls(p->fshader, &fd_buf);
+		GLboolean must_sync = !have_decls;
+		if (p->vshader->async_state == 1)
+			shd_async_consume_shader(p->vshader, must_sync);
+		if (p->fshader->async_state == 1)
+			shd_async_consume_shader(p->fshader, must_sync);
+		if ((p->vshader->async_state == 1 || p->fshader->async_state == 1) && !must_sync) {
+			/* Link asynchronously in place using parsed/extracted declarations. */
+			if (p->status == PROG_LINKED)
+				return;
+			const shd_decl_info *vd = &vd_buf;
+			const shd_decl_info *fd = &fd_buf;
+			p->status = PROG_LINKED;
+			p->async_unfinalized = GL_TRUE;
+			p->has_texcoord_remap = shd_build_texcoord_map(&p->vshader->semantics, &p->fshader->semantics, p->texcoord_map);
+
+			/* Build permanent fragment uniform array + shadow buffer */
+			p->frag_uniforms_num = fd->uniform_count;
+			if (p->frag_uniforms_num) {
+				p->frag_uniforms = (uniform *)vglCalloc(p->frag_uniforms_num, sizeof(uniform));
+				uint32_t fwords = 0;
+				for (uint32_t k = 0; k < p->frag_uniforms_num; k++) {
+					if (fd->uniforms[k].kind == UNIFORM_DATA)
+						fwords += shd_decl_word_count(fd->uniforms[k].comp_count, fd->uniforms[k].mat_rows, fd->uniforms[k].array_size);
+				}
+				if (fwords)
+					p->async_fshadow = vglCalloc(fwords, sizeof(uint32_t));
+				uint32_t foff = 0;
+				for (uint32_t k = 0; k < p->frag_uniforms_num; k++) {
+					uniform *u = &p->frag_uniforms[k];
+					const shd_decl_uniform *d = &fd->uniforms[k];
+					u->ptr = NULL;
+					u->type = (uniform_type)d->kind;
+					u->param_type = d->param_type;
+					u->comp_count = d->comp_count;
+					u->mat_rows = d->mat_rows;
+					u->gl_type = d->gl_type;
+					u->array_size = d->array_size;
+					u->sampler_index = 0;
+					strcpy(u->async_name, d->name);
+					if (d->kind == UNIFORM_DATA && p->async_fshadow) {
+						u->fptr = (uint32_t *)p->async_fshadow + foff;
+						foff += shd_decl_word_count(d->comp_count, d->mat_rows, d->array_size);
+					}
+				}
+			}
+
+			/* Build permanent vertex uniform array + shadow buffer (aliasing shared FS names) */
+			p->vert_uniforms_num = vd->uniform_count;
+			if (p->vert_uniforms_num) {
+				p->vert_uniforms = (uniform *)vglCalloc(p->vert_uniforms_num, sizeof(uniform));
+				uint32_t vwords = 0;
+				for (uint32_t k = 0; k < p->vert_uniforms_num; k++) {
+					if (vd->uniforms[k].kind == UNIFORM_DATA)
+						vwords += shd_decl_word_count(vd->uniforms[k].comp_count, vd->uniforms[k].mat_rows, vd->uniforms[k].array_size);
+				}
+				if (vwords)
+					p->async_vshadow = vglCalloc(vwords, sizeof(uint32_t));
+				uint32_t voff = 0;
+				for (uint32_t k = 0; k < p->vert_uniforms_num; k++) {
+					uniform *u = &p->vert_uniforms[k];
+					const shd_decl_uniform *d = &vd->uniforms[k];
+					u->ptr = NULL;
+					u->type = (uniform_type)d->kind;
+					u->param_type = d->param_type;
+					u->comp_count = d->comp_count;
+					u->mat_rows = d->mat_rows;
+					u->gl_type = d->gl_type;
+					u->array_size = d->array_size;
+					u->sampler_index = 0;
+					strcpy(u->async_name, d->name);
+					if (d->kind == UNIFORM_DATA && p->async_vshadow) {
+						u->vptr = (uint32_t *)p->async_vshadow + voff;
+						voff += shd_decl_word_count(d->comp_count, d->mat_rows, d->array_size);
+						for (uint32_t fk = 0; fk < p->frag_uniforms_num; fk++) {
+							if (p->frag_uniforms[fk].type == UNIFORM_DATA && !strcmp(p->frag_uniforms[fk].async_name, d->name)) {
+								u->fptr = p->frag_uniforms[fk].fptr;
+								break;
+							}
+						}
+					}
+				}
+			}
+
+			/* Assign deterministic GLuint locations to all declared VS attributes */
+			if (!p->glsl_attr_map && vd->attrib_count > 0)
+				p->glsl_attr_map = vglMalloc(sizeof(attr_mapping) * VERTEX_ATTRIBS_NUM);
+			uint32_t used_mask = 0;
+			for (int k = 0; k < p->num_glsl_attr; k++) {
+				if (p->glsl_attr_map[k].idx < VERTEX_ATTRIBS_NUM)
+					used_mask |= (1u << p->glsl_attr_map[k].idx);
+			}
+			for (uint8_t k = 0; k < vd->attrib_count; k++) {
+				GLboolean bound = GL_FALSE;
+				for (int m = 0; m < p->num_glsl_attr; m++) {
+					if (!strcmp(p->glsl_attr_map[m].name, vd->attribs[k].name)) {
+						bound = GL_TRUE;
+						break;
+					}
+				}
+				if (!bound && p->glsl_attr_map && p->num_glsl_attr < VERTEX_ATTRIBS_NUM) {
+					uint32_t loc = 0;
+					while (loc < VERTEX_ATTRIBS_NUM && (used_mask & (1u << loc)))
+						loc++;
+					if (loc < VERTEX_ATTRIBS_NUM) {
+						used_mask |= (1u << loc);
+						p->glsl_attr_map[p->num_glsl_attr].idx = loc;
+						strcpy(p->glsl_attr_map[p->num_glsl_attr].name, vd->attribs[k].name);
+						p->num_glsl_attr++;
+					}
+				}
+			}
+			p->attr_num = vd->attrib_count;
+			return;
+		}
+		/* Both stages just finished from worker before link: bind attributes now. */
+		if (p->vshader->prog && p->attr_highest_idx == 0) {
+			set_default_attrib_binding();
+			apply_deferred_attrib_map(p);
+		}
+	}
+#endif
 #ifndef SKIP_ERROR_HANDLING
 	if (glsl_sema_mode == VGL_MODE_POSTPONED) {
 		if (!(p->fshader->prog || (p->fshader->is_glsl && p->fshader->source)) || !(p->vshader->prog || (p->vshader->is_glsl && p->vshader->source))) {
@@ -3067,6 +3940,11 @@ void glLinkProgram(GLuint progr) {
 		}
 	}
 #endif
+
+	if (p->vshader->prog && p->fshader->prog && p->attr_highest_idx == 0) {
+		set_default_attrib_binding();
+		apply_deferred_attrib_map(p);
+	}
 
 	// With VGL_MODE_POSTPONED we perform shaders translation+compilation and attributes binding prior actual program linking
 	if (glsl_sema_mode == VGL_MODE_POSTPONED && (p->vshader->is_glsl || p->fshader->is_glsl)) {
@@ -3197,14 +4075,7 @@ void glLinkProgram(GLuint progr) {
 			// Setting progressive default attribute bindings
 #endif
 		set_default_attrib_binding();
-
-		if (p->glsl_attr_map) {
-			for (int i = 0; i < p->num_glsl_attr; i++) {
-				glBindAttribLocation(progr, p->glsl_attr_map[i].idx, p->glsl_attr_map[i].name);
-			}
-			vgl_free(p->glsl_attr_map);
-			p->glsl_attr_map = NULL;
-		}
+		apply_deferred_attrib_map(p);
 #ifdef HAVE_LINK_TRACE
 		sceClibPrintf("VGL_LINK attributes_end program=%u count=%u\n",
 			(unsigned)progr, (unsigned)p->attr_highest_idx);
@@ -3219,11 +4090,16 @@ void glLinkProgram(GLuint progr) {
 #ifdef HAVE_BIOSHOCK_RENDERER
 	// Both stages are compiled: substitute a pair the loader knows, then give
 	// the vertex program that will run its bone palette block
-	coordinate_pair_prepare(p);
+	unsigned water_family = coordinate_pair_prepare(p);
 	if (!ml_bioshock_bone_buffer_metadata(p->vshader)) {
 		coordinate_pair_release(p);
 		return;
 	}
+#ifdef HAVE_ASYNC_SHADERS
+	p->has_texcoord_remap = water_family ? GL_FALSE : shd_build_texcoord_map(&p->vshader->semantics, &p->fshader->semantics, p->texcoord_map);
+#endif
+#elif defined(HAVE_ASYNC_SHADERS)
+	p->has_texcoord_remap = shd_build_texcoord_map(&p->vshader->semantics, &p->fshader->semantics, p->texcoord_map);
 #endif
 	p->status = PROG_LINKED;
 #ifdef HAVE_LINK_TRACE
@@ -3286,6 +4162,7 @@ void glLinkProgram(GLuint progr) {
 				uniform *u = &p->frag_uniforms[j++];
 				u->ptr = param;
 				u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
+				u->param_type = SCE_GXM_PARAMETER_TYPE_S32;
 				u->sampler_index = 0;
 				p->frag_texunits[texunit_idx - 1] = u;
 #ifdef HAVE_GLSL_TEXTURE_SIZE
@@ -3308,6 +4185,7 @@ void glLinkProgram(GLuint progr) {
 				u->vptr = NULL;
 				u->fptr = (uint8_t *)p->unif_fbuffer + sceGxmProgramParameterGetResourceIndex(param) * 4;
 				u->type = UNIFORM_DATA;
+				u->param_type = (uint8_t)sceGxmProgramParameterGetType(param);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 				u->sampler = NULL;
 				const char *pname = sceGxmProgramParameterGetName(param);
@@ -3398,12 +4276,14 @@ void glLinkProgram(GLuint progr) {
 				uniform *u = &p->vert_uniforms[j++];
 				u->ptr = param;
 				u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
+				u->param_type = SCE_GXM_PARAMETER_TYPE_S32;
 				u->sampler_index = 0;
 				p->vert_texunits[texunit_idx - 1] = u;
 			} else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && sceGxmProgramParameterGetContainerIndex(param) == UBOS_NUM) {
 				uniform *u = &p->vert_uniforms[j++];
 				u->ptr = param;
 				u->type = UNIFORM_DATA;
+				u->param_type = (uint8_t)sceGxmProgramParameterGetType(param);
 				u->vptr = (uint8_t *)p->unif_vbuffer + sceGxmProgramParameterGetResourceIndex(param) * 4;
 				u->fptr = get_uniform_alias_data_ptr(p->frag_uniforms, p->frag_uniforms_num, sceGxmProgramParameterGetName(param));
 			}
@@ -3434,7 +4314,7 @@ void glLinkProgram(GLuint progr) {
 	if (p->attr_mode != VGL_ATTRIB_REGULAR) {
 		patch_vertex_program(p->vshader->id, p->attr, p->attr_num,
 			p->stream, p->attr_mode == VGL_ATTRIB_UNPACKED ? p->attr_num : 1, &p->vprog);
-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
+		patch_fragment_program_gles(p->fshader->id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, VGL_ACTIVE_MSAA_MODE, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &p->fprog);
 		p->is_fbo_float = is_fbo_float;
 #ifdef HAVE_ACCURATE_MSAA
 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE;
@@ -3488,7 +4368,11 @@ void glUseProgram(GLuint prog) {
 		}
 		program *p = &progs[prog - 1];
 		if (p->status != PROG_LINKED || !p->vshader || !p->fshader ||
+#ifdef HAVE_ASYNC_SHADERS
+		    (!p->async_unfinalized && (!p->vshader->prog || !p->fshader->prog))) {
+#else
 		    !p->vshader->prog || !p->fshader->prog) {
+#endif
 			SET_GL_ERROR_WITH_VALUE(GL_INVALID_OPERATION, prog)
 		}
 	}
@@ -3544,7 +4428,11 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 	program *p = &progs[prog - 1];
 	/* Failed compilation/linking leaves no executable for SDK reflection. */
 	if (p->status != PROG_LINKED || !p->vshader || !p->fshader ||
+#ifdef HAVE_ASYNC_SHADERS
+	    (!p->async_unfinalized && (!p->vshader->prog || !p->fshader->prog))) {
+#else
 	    !p->vshader->prog || !p->fshader->prog) {
+#endif
 		SET_GL_ERROR_WITH_RET_AND_VALUE(GL_INVALID_OPERATION, -1, prog)
 	}
 
@@ -3575,6 +4463,54 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 	}
 
 	uniform_location ret;
+#endif
+#ifdef HAVE_ASYNC_SHADERS
+	if (p->async_unfinalized) {
+		char lookup_name[64];
+		const char *br = strchr(name, '[');
+		if (br) {
+#ifndef STRICT_UNIFORMS_COMPLIANCE
+			if (atoi(br + 1) != 0)
+				return -1;
+#endif
+			size_t n = (size_t)(br - name);
+			if (n >= sizeof(lookup_name)) n = sizeof(lookup_name) - 1;
+			memcpy(lookup_name, name, n);
+			lookup_name[n] = 0;
+		} else {
+			strncpy(lookup_name, name, sizeof(lookup_name) - 1);
+			lookup_name[sizeof(lookup_name) - 1] = 0;
+		}
+		for (uint32_t i = 0; i < p->vert_uniforms_num; i++) {
+			if (!strcmp(p->vert_uniforms[i].async_name, lookup_name)) {
+#ifdef STRICT_UNIFORMS_COMPLIANCE
+				ret.is_vertex = GL_TRUE;
+				ret.offset = index;
+				ret.zero = 0;
+				ret.program_idx = prog - 1;
+				ret.uniform_idx = i;
+				return ret.raw;
+#else
+				return -((GLint)&p->vert_uniforms[i]);
+#endif
+			}
+		}
+		for (uint32_t i = 0; i < p->frag_uniforms_num; i++) {
+			if (!strcmp(p->frag_uniforms[i].async_name, lookup_name)) {
+#ifdef STRICT_UNIFORMS_COMPLIANCE
+				ret.is_vertex = GL_FALSE;
+				ret.offset = index;
+				ret.zero = 0;
+				ret.program_idx = prog - 1;
+				ret.uniform_idx = i;
+				return ret.raw;
+#else
+				return -((GLint)&p->frag_uniforms[i]);
+#endif
+			}
+		}
+		return -1;
+	}
 #endif
 	// Checking if parameter is a vertex or fragment related one
 	uniform *j;
@@ -3618,8 +4554,8 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 }
 
 #define vgl_fill_uniform_data(p, type, size, count) { \
+	const SceGxmParameterType dst_type = (SceGxmParameterType)u->param_type; \
 	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
-		const SceGxmParameterType dst_type = sceGxmProgramParameterGetType(u->ptr); \
 		if (dst_type == type) { \
 			if (u->vptr) { \
 				__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
@@ -3641,11 +4577,11 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 		} \
 	} else { \
 		if (u->vptr) { \
-			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
+			vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
 			dirty_shader_vert_unifs = GL_TRUE; \
 		} \
 		if (u->fptr) { \
-			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
+			vglSetUniformData(u->fptr, dst_type, offs, count, size, p, type); \
 			dirty_shader_frag_unifs = GL_TRUE; \
 		} \
 	} \
@@ -4439,12 +5375,20 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar *name) {
 	// Grabbing passed program
 	program *p = &progs[prog - 1];
 	
-	// If we use VGL_MODE_POSTPONED, we perform attributes binding in glLinkProgram
-	if (glsl_sema_mode == VGL_MODE_POSTPONED && p->vshader->is_glsl) {
+	// If we use VGL_MODE_POSTPONED (or vertex shader is still compiling async / defaults not yet bound), defer binding to link/finalize
+	if ((glsl_sema_mode == VGL_MODE_POSTPONED && p->vshader && p->vshader->is_glsl) || !p->vshader || !p->vshader->prog || p->attr_highest_idx == 0) {
 		if (!p->glsl_attr_map)
 			p->glsl_attr_map = vglMalloc(sizeof(attr_mapping) * VERTEX_ATTRIBS_NUM);
-		p->glsl_attr_map[p->num_glsl_attr].idx = index;
-		strcpy(p->glsl_attr_map[p->num_glsl_attr++].name, name);
+		for (int i = 0; i < p->num_glsl_attr; i++) {
+			if (!strcmp(p->glsl_attr_map[i].name, name)) {
+				p->glsl_attr_map[i].idx = index;
+				return;
+			}
+		}
+		if (p->num_glsl_attr < VERTEX_ATTRIBS_NUM) {
+			p->glsl_attr_map[p->num_glsl_attr].idx = index;
+			strcpy(p->glsl_attr_map[p->num_glsl_attr++].name, name);
+		}
 		return;
 	}
 
@@ -4480,9 +5424,25 @@ GLint glGetAttribLocation(GLuint prog, const GLchar *name) {
 	program *p = &progs[prog - 1];
 	/* Failed compilation/linking leaves no executable for SDK reflection. */
 	if (p->status != PROG_LINKED || !p->vshader || !p->fshader ||
+#ifdef HAVE_ASYNC_SHADERS
+	    (!p->async_unfinalized && (!p->vshader->prog || !p->fshader->prog))) {
+#else
 	    !p->vshader->prog || !p->fshader->prog) {
+#endif
 		SET_GL_ERROR_WITH_RET_AND_VALUE(GL_INVALID_OPERATION, -1, prog)
 	}
+
+#ifdef HAVE_ASYNC_SHADERS
+	if (p->async_unfinalized) {
+		if (p->glsl_attr_map) {
+			for (int i = 0; i < p->num_glsl_attr; i++) {
+				if (!strcmp(p->glsl_attr_map[i].name, name))
+					return (GLint)p->glsl_attr_map[i].idx;
+			}
+		}
+		return -1;
+	}
+#endif
 
 	const SceGxmProgramParameter *param = sceGxmProgramFindParameterByName(p->vshader->prog, name);
 	if (param == NULL || sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE)
@@ -4510,26 +5470,67 @@ void glGetActiveAttrib(GLuint prog, GLuint index, GLsizei bufSize, GLsizei *leng
 	// Grabbing passed program
 	program *p = &progs[prog - 1];
 
+#ifdef HAVE_ASYNC_SHADERS
+	if (p->async_unfinalized && p->vshader && !p->vshader->prog) {
+		static shd_decl_info di_buf;
+		if (shd_get_stage_decls(p->vshader, &di_buf) && index < di_buf.attrib_count) {
+			const char *pname = di_buf.attribs[index].name;
+			GLsizei copy_len = (bufSize > 0 && name) ? (GLsizei)min(strlen(pname), (size_t)(bufSize - 1)) : 0;
+			if (length)
+				*length = copy_len;
+			if (bufSize > 0 && name) {
+				strncpy(name, pname, copy_len);
+				name[copy_len] = 0;
+			}
+			if (type)
+				*type = di_buf.attribs[index].gl_type;
+			if (size)
+				*size = 1;
+		}
+		return;
+	}
+#endif
+
+	if (!p->vshader || !p->vshader->prog)
+		return;
+
 	int i, cnt = sceGxmProgramGetParameterCount(p->vshader->prog);
 	uint32_t *ptr = vglProgramGetParameterBase(p->vshader->prog);
-	SceGxmProgramParameter *param;
+	SceGxmProgramParameter *param = NULL;
+	SceGxmProgramParameter *nth_attr = NULL;
+	GLuint attr_seen = 0;
 	for (i = 0; i < cnt; i++) {
-		param = (SceGxmProgramParameter *)ptr;
-		if (sceGxmProgramParameterGetCategory(param) == SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE && (sceGxmProgramParameterGetResourceIndex(param) / 4) == index)
-			break;
+		SceGxmProgramParameter *cand = (SceGxmProgramParameter *)ptr;
+		if (sceGxmProgramParameterGetCategory(cand) == SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE) {
+			if (attr_seen == index)
+				nth_attr = cand;
+			attr_seen++;
+			if ((sceGxmProgramParameterGetResourceIndex(cand) / 4) == index) {
+				param = cand;
+				break;
+			}
+		}
 		ptr += 4;
 	}
+	if (!param)
+		param = nth_attr;
+	if (!param)
+		return;
 
 	// Copying attribute name
 	const char *pname = sceGxmProgramParameterGetName(param);
-	bufSize = min(strlen(pname), bufSize - 1);
+	GLsizei copy_len = (bufSize > 0 && name) ? (GLsizei)min(strlen(pname), (size_t)(bufSize - 1)) : 0;
 	if (length)
-		*length = bufSize;
-	strncpy(name, pname, bufSize);
-	name[bufSize] = 0;
+		*length = copy_len;
+	if (bufSize > 0 && name) {
+		strncpy(name, pname, copy_len);
+		name[copy_len] = 0;
+	}
 
-	*type = gxm_attr_type_to_gl(sceGxmProgramParameterGetComponentCount(param), sceGxmProgramParameterGetArraySize(param));
-	*size = 1;
+	if (type)
+		*type = gxm_attr_type_to_gl(sceGxmProgramParameterGetComponentCount(param), sceGxmProgramParameterGetArraySize(param));
+	if (size)
+		*size = 1;
 }
 
 static GLsizei copy_active_uniform_name(GLchar *name, GLsizei bufSize, const char *pname, GLint array_size) {
@@ -4577,30 +5578,40 @@ void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufSize, GLsizei *len
 	}
 
 	// Detecting uniform type
-	const char *pname = sceGxmProgramParameterGetName(u->ptr);
-	if (sceGxmProgramParameterGetCategory(u->ptr) == SCE_GXM_PARAMETER_CATEGORY_SAMPLER) {
-		*type = sceGxmProgramParameterIsSamplerCube(u->ptr) ? GL_SAMPLER_CUBE : GL_SAMPLER_2D;
-		*size = 1;
-	} else {
-		*size = sceGxmProgramParameterGetArraySize(u->ptr);
-		*type = gxm_unif_type_to_gl(sceGxmProgramParameterGetType(u->ptr), sceGxmProgramParameterGetComponentCount(u->ptr), size);
-		if (*type >= GL_FLOAT_VEC2 && *type <= GL_FLOAT_VEC4 && *size > 1) {
-			matrix_uniform *m = p->vshader->mat;
-			while (m) {
-				if (m->ptr == u->ptr) {
-					gxm_unif_to_mat(type, size);
-					break;
-				}
-				m = (matrix_uniform *)m->chain;
-			}
-			if (!m) {
-				m = p->fshader->mat;
+	const char *pname;
+#ifdef HAVE_ASYNC_SHADERS
+	if (!u->ptr) {
+		pname = u->async_name;
+		*type = u->gl_type;
+		*size = u->array_size ? u->array_size : 1;
+	} else
+#endif
+	{
+		pname = sceGxmProgramParameterGetName(u->ptr);
+		if (sceGxmProgramParameterGetCategory(u->ptr) == SCE_GXM_PARAMETER_CATEGORY_SAMPLER) {
+			*type = sceGxmProgramParameterIsSamplerCube(u->ptr) ? GL_SAMPLER_CUBE : GL_SAMPLER_2D;
+			*size = 1;
+		} else {
+			*size = sceGxmProgramParameterGetArraySize(u->ptr);
+			*type = gxm_unif_type_to_gl(sceGxmProgramParameterGetType(u->ptr), sceGxmProgramParameterGetComponentCount(u->ptr), size);
+			if (*type >= GL_FLOAT_VEC2 && *type <= GL_FLOAT_VEC4 && *size > 1) {
+				matrix_uniform *m = p->vshader->mat;
 				while (m) {
 					if (m->ptr == u->ptr) {
 						gxm_unif_to_mat(type, size);
 						break;
 					}
 					m = (matrix_uniform *)m->chain;
+				}
+				if (!m) {
+					m = p->fshader->mat;
+					while (m) {
+						if (m->ptr == u->ptr) {
+							gxm_unif_to_mat(type, size);
+							break;
+						}
+						m = (matrix_uniform *)m->chain;
+					}
 				}
 			}
 		}
@@ -4910,6 +5921,10 @@ int vgl_index_opt_transform(vgl_io_transform *t) {
 	if (!cur_program)
 		return 0;
 	program *p = &progs[cur_program - 1];
+#ifdef HAVE_ASYNC_SHADERS
+	if (p->async_unfinalized && !shd_async_prepare_draw(p))
+		return 0;
+#endif
 	if (!p->vshader || !p->vshader->prog || !p->unif_vbuffer)
 		return 0;
 	if (p->io_cull == 0) {

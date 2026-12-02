@@ -269,18 +269,28 @@ void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, struct texture *
 	do { \
 		if ((tex)->async_state) \
 			vgl_tex_async_bind_frag((ctx), (unit), (tex)); \
+		else if ((tex)->last_frame == OBJ_CACHED || (tex)->status != TEX_VALID || (uintptr_t)(tex)->data <= 1u) \
+			sceGxmSetFragmentTexture((ctx), (unit), &texture_slots[0].gxm_tex); \
 		else \
 			sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex); \
 	} while (0)
 #define vgl_mark_tex_used(tex) \
 	do { \
-		if (!(tex)->async_state) \
+		if (!(tex)->async_state && (tex)->last_frame != OBJ_CACHED) \
 			(tex)->last_frame = vgl_framecount; \
 	} while (0)
 #else
 #define vgl_bind_frag_tex(ctx, unit, tex) sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex)
 #define vgl_mark_tex_used(tex) (tex)->last_frame = vgl_framecount
 #endif
+
+extern GLboolean vgl_transfer_pending;
+static inline void vgl_transfer_wait(void) {
+	if (vgl_transfer_pending) {
+		sceGxmTransferFinish();
+		vgl_transfer_pending = GL_FALSE;
+	}
+}
 
 // Internal constants set in bootup phase
 extern int DISPLAY_WIDTH; // Display width in pixels
@@ -495,8 +505,32 @@ static inline __attribute__((always_inline)) void patch_vertex_program(SceGxmSha
 	}
 #endif
 }
+typedef int (*vgl_create_frag_gles_fn)(
+	SceGxmShaderPatcher *patcher,
+	SceGxmShaderPatcherId programId,
+	SceUInt32 outputFormat,
+	SceUInt32 multisampleMode,
+	const SceGxmBlendInfo *blendInfo,
+	const SceGxmProgram *vertexProgram,
+	const uint8_t *texCoordMap,
+	SceGxmFragmentProgram **fragmentProgram);
+extern vgl_create_frag_gles_fn vgl_create_frag_gles;
+extern volatile SceUID vgl_bg_shader_worker_tid;
+
 static inline __attribute__((always_inline)) void patch_fragment_program(SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat fmt, SceGxmMultisampleMode msaa_mode, const SceGxmBlendInfo *blend_cfg, const SceGxmProgram *vertex_link, SceGxmFragmentProgram **prog) {
 	int r = sceGxmShaderPatcherCreateFragmentProgram(gxm_shader_patcher, id, fmt, msaa_mode, blend_cfg, vertex_link, prog);
+#ifdef LOG_ERRORS
+	if (r) {
+		vgl_log("Fragment shader patching failed (%s) on shader 0x%X.\n", get_gxm_error_literal(r), id);
+		return;
+	}
+#endif
+}
+
+static inline __attribute__((always_inline)) void patch_fragment_program_gles(SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat fmt, SceGxmMultisampleMode msaa_mode, const SceGxmBlendInfo *blend_cfg, const SceGxmProgram *vertex_link, const uint8_t *texcoord_map, SceGxmFragmentProgram **prog) {
+	int r = (texcoord_map && vgl_create_frag_gles)
+		? vgl_create_frag_gles(gxm_shader_patcher, id, fmt, msaa_mode, blend_cfg, vertex_link, texcoord_map, prog)
+		: sceGxmShaderPatcherCreateFragmentProgram(gxm_shader_patcher, id, fmt, msaa_mode, blend_cfg, vertex_link, prog);
 #ifdef LOG_ERRORS
 	if (r) {
 		vgl_log("Fragment shader patching failed (%s) on shader 0x%X.\n", get_gxm_error_literal(r), id);
@@ -729,6 +763,8 @@ extern uint32_t vgl_index_opt_run[][2];
 // index_opt.c: reordered copy of a static triangle-list index range (or src)
 const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t count, const uint16_t *src);
 void vgl_index_opt_invalidate(const vbo *buf);
+GLboolean vgl_index_opt_has_entries(void);
+void vgl_index_opt_flush(void);
 #define index_opt_invalidate(b) vgl_index_opt_invalidate(b)
 #else
 #define index_opt_invalidate(b)
@@ -877,6 +913,7 @@ typedef struct {
 	uint16_t slot;
 	GLboolean dirty;
 	GLboolean is_glsl;
+	GLboolean is_preprocessed;
 	binds_map semantics;
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 	glsl_samplers_info sized_samplers[SCE_GXM_MAX_TEXTURE_UNITS];
@@ -895,6 +932,16 @@ typedef struct {
 	const SceGxmProgram *variant_prog;
 	SceGxmShaderPatcherId variant_id;
 	int8_t variant_state; // 0 pending, 1 ready, -1 none
+#endif
+#if defined(HAVE_SHADER_PACK) || defined(HAVE_ASYNC_SHADERS)
+	uint64_t stage_hash;
+	uint64_t raw_hash;
+#endif
+#ifdef HAVE_ASYNC_SHADERS
+	uint32_t async_gen;
+	uint8_t async_state; // 0=none, 1=queued/compiling, 2=done
+	uint8_t sync_link;
+	void *decl_info;
 #endif
 #ifdef HAVE_SHARK_LOG
 	char *log;
@@ -1321,6 +1368,9 @@ GLenum gxm_blend_eq_to_gl(SceGxmBlendFunc factor); // Converts SceGxmBlendFunc t
 
 /* custom_shaders.c */
 void reset_custom_shaders(void); // Resets custom shaders
+#ifdef HAVE_ASYNC_SHADERS
+void shd_async_frame_step(uint32_t max_finalize);
+#endif
 float *reserve_attrib_pool(uint8_t count);
 void _vglDrawObjects_CustomShadersIMPL(); // vglDrawObjects implementation for rendering with custom shaders
 GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, uint32_t top_idx, uint32_t base_idx, GLboolean is_short); // glDrawElements implementation for rendering with custom shaders
@@ -1417,7 +1467,9 @@ static inline __attribute__((always_inline)) uint32_t get_color_from_texture(Sce
 
 static inline __attribute__((always_inline)) void _glFramebufferTexture2D(framebuffer *fb, GLenum attachment, texture *tex, GLuint tex_id) {
 #ifdef HAVE_TEX_CACHE
-	restore_tex_cache(tex)
+	if (tex_id != 0 && (tex->async_state || tex->last_frame == OBJ_CACHED)) {
+		vgl_tex_cache_restore(tex);
+	}
 #endif
 	// Extracting texture data
 	int old_w = fb->width, old_h = fb->height;

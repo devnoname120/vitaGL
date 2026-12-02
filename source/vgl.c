@@ -183,6 +183,7 @@ uint8_t *vgl_reserve_data_pool(uint32_t size) {
 	uint8_t *res = circular_data_pool_ptr;
 	circular_data_pool_ptr += size;
 	if (circular_data_pool_ptr > circular_data_pool_limit) {
+		vgl_transfer_wait();
 		circular_data_pool_ptr = circular_data_pool + size;
 		return circular_data_pool;
 	}
@@ -630,7 +631,12 @@ void *vglForceAllocAligned(uint32_t alignment, uint32_t size, GLboolean for_gpu)
 	return for_gpu ? gpu_alloc_mapped_aligned_for_gpu(alignment, size) : gpu_alloc_mapped_aligned_for_cpu(alignment, size);
 }
 
+volatile SceUID vgl_bg_shader_worker_tid = -1;
+
 void *vglMalloc(uint32_t size) {
+	if (vgl_bg_shader_worker_tid >= 0 && sceKernelGetThreadId() == vgl_bg_shader_worker_tid)
+		return vgl_malloc(size, VGL_MEM_EXTERNAL);
+
 	// First we try to use newlib mem
 	void *res = vgl_malloc(size, VGL_MEM_EXTERNAL);
 	if (res)
@@ -655,6 +661,8 @@ void *vglMalloc(uint32_t size) {
 	res = vgl_malloc(size, VGL_MEM_VRAM);
 
 	if (!res) {
+		if (vgl_bg_shader_worker_tid >= 0 && sceKernelGetThreadId() == vgl_bg_shader_worker_tid)
+			return NULL;
 		vgl_log("%s:%d: vglMalloc failed allocating %u bytes (Call generated from 0x%08X). Attempting to recover enough memory to go past it.\n", __FILE__, __LINE__, size, __builtin_return_address(0));
 		unsafe_allocator_counter = 0;
 		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(MEM_ALIGNMENT, size);
@@ -675,6 +683,9 @@ size_t vglMallocUsableSize(void *ptr) {
 }
 
 void *vglMemalign(uint32_t alignment, uint32_t size) {
+	if (vgl_bg_shader_worker_tid >= 0 && sceKernelGetThreadId() == vgl_bg_shader_worker_tid)
+		return vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+
 	// First we try to use newlib mem
 	void *res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
 	if (res)
@@ -699,6 +710,8 @@ void *vglMemalign(uint32_t alignment, uint32_t size) {
 	res = vgl_memalign(alignment, size, VGL_MEM_VRAM);
 
 	if (!res) {
+		if (vgl_bg_shader_worker_tid >= 0 && sceKernelGetThreadId() == vgl_bg_shader_worker_tid)
+			return NULL;
 		vgl_log("%s:%d: vglMemalign failed allocating 0x%X bytes with 0x%X alignment.\n", __FILE__, __LINE__, size, alignment);
 		unsafe_allocator_counter = 0;
 		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(alignment, size);
@@ -715,6 +728,9 @@ void *vglMemalign(uint32_t alignment, uint32_t size) {
 }
 
 void *vglCalloc(uint32_t nmember, uint32_t size) {
+	if (vgl_bg_shader_worker_tid >= 0 && sceKernelGetThreadId() == vgl_bg_shader_worker_tid)
+		return vgl_calloc(nmember, size, VGL_MEM_EXTERNAL);
+
 	// First we try to use newlib mem
 	void *res = vgl_calloc(nmember, size, VGL_MEM_EXTERNAL);
 	if (res)
@@ -739,6 +755,8 @@ void *vglCalloc(uint32_t nmember, uint32_t size) {
 	res = vgl_calloc(nmember, size, VGL_MEM_VRAM);
 
 	if (!res) {
+		if (vgl_bg_shader_worker_tid >= 0 && sceKernelGetThreadId() == vgl_bg_shader_worker_tid)
+			return NULL;
 		vgl_log("%s:%d: vglCalloc failed allocating 0x%X blocks of 0x%X bytes.\n", __FILE__, __LINE__, nmember, size);
 		unsafe_allocator_counter = 0;
 		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(MEM_ALIGNMENT, size * nmember);

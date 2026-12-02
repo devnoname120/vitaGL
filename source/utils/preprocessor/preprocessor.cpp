@@ -2151,12 +2151,19 @@ char *glsl_preprocessor_run(char *mode, const char *infile) {
 	defines.push_back("#define GL_ES 1");
 	defines.push_back("#define VITAGL");
 	std::map<std::string, std::string> hasCppAttributeMap;
-	out = preprocessor::preprocess(mode, infile, "", defines, dummy, dummy, dummy, hasCppAttributeMap, false);
+	out = std::move(preprocessor::preprocess(mode, infile, "", defines, dummy, dummy, dummy, hasCppAttributeMap, false));
+	preprocessor::g_outstring.clear();
+	preprocessor::g_outstring.shrink_to_fit();
 	return (char *)out.c_str();
 }
 
 void glsl_preprocessor_clean() {
 	out.clear();
 	out.shrink_to_fit();
+	preprocessor::g_outstring.clear();
+	preprocessor::g_outstring.shrink_to_fit();
+	preprocessor::g_stacks.clear();
+	preprocessor::g_blacklist.clear();
+	preprocessor::g_attributeMap.clear();
 }
 }

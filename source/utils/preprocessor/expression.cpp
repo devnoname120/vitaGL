@@ -71,16 +71,26 @@ namespace expression
     // 2 or -2
     Node* parse_factor()
     {
-        Node* exp = new Node; //( Node*)malloc(sizeof( Node));
         int type = getType();
 
         if (type == OPEN_BRACKET) {
             advance();
-            exp = parse_exp();
-            if (getType() != CLOSE_BRACKET) fail("Expected )");
+            Node* exp = parse_exp();
+            if (getType() != CLOSE_BRACKET) {
+                delete exp;
+                fail("Expected )");
+            }
             advance();
+            return exp;
         }
-        else if (type == NUMBER) {
+
+        if (type != NUMBER && type != CHAR && type != MINUS &&
+            type != PLUS && type != TILDE && type != EXCLAM) {
+            fail("Expected literal or unary operator");
+        }
+
+        Node* exp = new Node; //( Node*)malloc(sizeof( Node));
+        if (type == NUMBER) {
             exp->type = NUMBER;
             exp->id = ptok->id; //newStr(tokenHead->id);
             exp->child = NULL;
@@ -95,25 +105,23 @@ namespace expression
         else if (type == MINUS) {
             exp->type = UNARY_MINUS;
             advance();
-            exp->child = parse_factor();
+            try { exp->child = parse_factor(); } catch (...) { delete exp; throw; }
         }
         else if (type == PLUS) {
             exp->type = UNARY_PLUS;
             advance();
-            exp->child = parse_factor();
+            try { exp->child = parse_factor(); } catch (...) { delete exp; throw; }
         }
         else if (type == TILDE) {
             exp->type = UNARY_COMPLEMENT;
             advance();
-            exp->child = parse_factor();
+            try { exp->child = parse_factor(); } catch (...) { delete exp; throw; }
         }
         else if (type == EXCLAM) {
             exp->type = UNARY_NOT;
             advance();
-            exp->child = parse_factor();
+            try { exp->child = parse_factor(); } catch (...) { delete exp; throw; }
         }
-        else
-            fail("Expected literal or unary operator");
 
         return exp;
     }
@@ -635,7 +643,12 @@ namespace expression
 
         ptok++;
         Node* tree = parse_exp();   // uses and advances ptok
-        processTree(tree);          // result stored in eax
+        try {
+            processTree(tree);      // result stored in eax
+        } catch (...) {
+            delete tree;
+            throw;
+        }
         delete tree;                // deletes entire tree
         return eax;
     }

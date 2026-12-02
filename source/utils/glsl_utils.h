@@ -41,12 +41,14 @@ extern GLboolean glsl_is_first_shader;
 extern GLboolean glsl_precision_low;
 extern GLenum glsl_sema_mode;
 extern GLenum prev_shader_type;
+extern binds_map glsl_bindings_map;
 
 void glsl_translate_with_shader_pair(char *text, GLenum type, GLboolean hasFrontFacing);
 void glsl_translate_with_global(char *text, GLenum type, GLboolean hasFrontFacing);
 
 void glsl_nuke_comments(char *txt);
 
+GLboolean glsl_preprocess_shader(shader *s);
 GLboolean glsl_translator_process(shader *s);
 GLboolean glsl_translator_set_process(shader *vs, shader *fs);
 

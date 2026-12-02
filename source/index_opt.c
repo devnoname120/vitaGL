@@ -55,7 +55,7 @@ typedef struct {
 
 static io_entry io_table[IO_SETS][IO_WAYS];
 static uint32_t io_bloom[128]; // buffers that may have entries
-static uint32_t io_bytes, io_budget_frame, io_budget_used, io_model = 0xffffffffu;
+static uint32_t io_bytes, io_entries, io_budget_frame, io_budget_used, io_model = 0xffffffffu;
 static uint32_t io_stats_frame, io_stats[9]; // draws, indices, orig misses, misses, built, kept, no-colour idx, no-depth-write idx, repeat idx
 
 extern unsigned ml_experiment_knobs2 __attribute__((weak));
@@ -75,6 +75,10 @@ static void io_drop(io_entry *e) {
 	e->nclusters = 0;
 	e->pos_vbo = NULL;
 #endif
+	if (e->buf) {
+		if (io_entries)
+			io_entries--;
+	}
 	e->buf = NULL;
 	e->opt = NULL;
 }
@@ -114,6 +118,22 @@ static uint32_t *s_off, *s_stamp, *s_tris;
 static uint16_t *s_live, *s_copy;
 static uint8_t *s_done;
 static uint32_t s_vcap, s_icap;
+
+GLboolean vgl_index_opt_has_entries(void) {
+	return (io_entries != 0 || s_vcap != 0 || s_icap != 0) ? GL_TRUE : GL_FALSE;
+}
+
+void vgl_index_opt_flush(void) {
+	io_flush();
+	free(s_off); s_off = NULL;
+	free(s_stamp); s_stamp = NULL;
+	free(s_live); s_live = NULL;
+	free(s_tris); s_tris = NULL;
+	free(s_copy); s_copy = NULL;
+	free(s_done); s_done = NULL;
+	s_vcap = 0;
+	s_icap = 0;
+}
 
 static int io_reserve(uint32_t span, uint32_t count) {
 	if (span > s_vcap) {
@@ -603,6 +623,7 @@ const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t co
 		if (e->buf)
 			io_drop(e);
 		e->buf = buf;
+		io_entries++;
 		e->store = buf->ptr;
 		e->offset = offset;
 		e->count = (uint32_t)count;

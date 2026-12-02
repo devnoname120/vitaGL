@@ -155,6 +155,7 @@ void gpu_alloc_paletted_texture(int32_t level, uint32_t w, uint32_t h, SceGxmTex
 void gpu_alloc_planar_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const void *data, texture *tex);
 
 // Dealloc a texture data
+extern texture texture_slots[];
 static inline __attribute__((always_inline)) void gpu_free_texture_data(texture *tex) {
 	// Deallocating texture
 	if (tex->data != NULL) {
@@ -164,6 +165,10 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture 
 			vgl_tex_async_cancel(tex);
 			vgl_tex_cache_note_discard(tex);
 			tex->data = NULL;
+			tex->status = TEX_UNINITIALIZED;
+			tex->mip_count = 0;
+			if (tex != &texture_slots[0])
+				tex->gxm_tex = texture_slots[0].gxm_tex;
 			tex->last_frame = OBJ_NOT_USED;
 			return;
 		}
@@ -171,6 +176,7 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture 
 #endif
 #ifndef TEXTURES_SPEEDHACK
 		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
+			vgl_transfer_wait();
 			vgl_free(tex->data);
 		} else
 #endif
@@ -179,6 +185,10 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture 
 		}
 		tex->data = NULL;
 	}
+	tex->status = TEX_UNINITIALIZED;
+	tex->mip_count = 0;
+	if (tex != &texture_slots[0])
+		tex->gxm_tex = texture_slots[0].gxm_tex;
 	if (tex->palette_data != NULL) {
 #ifndef TEXTURES_SPEEDHACK
 		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {

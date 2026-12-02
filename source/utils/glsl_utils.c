@@ -141,13 +141,69 @@ static GLboolean glsl_replace_marker_progressive(glsl_buffer *buf, GLsizei pream
 	return GL_TRUE;
 }
 
-#define glsl_get_existing_texcoord_bind(idx, s) \
-	for (int j = 0; j < MAX_CG_TEXCOORD_ID; j++) { \
-		if (glsl_bindings_map.texcoord_used[j] && !strcmp(glsl_bindings_map.texcoord_names[j], s)) { \
-			idx = j; \
-			break; \
-		} \
+static int glsl_find_texcoord_bind(const char *s) {
+	const char *br = strchr(s, '[');
+	char key[64];
+	if (br) {
+		size_t base_len = (size_t)(br - s);
+		if (base_len > sizeof(key) - 4)
+			base_len = sizeof(key) - 4;
+		memcpy(key, s, base_len);
+		memcpy(key + base_len, "[0]", 4);
+		for (int j = 0; j < MAX_CG_TEXCOORD_ID; j++) {
+			if (glsl_bindings_map.texcoord_used[j] &&
+				(!strcmp(glsl_bindings_map.texcoord_names[j], s) ||
+				 !strcmp(glsl_bindings_map.texcoord_names[j], key))) {
+				return j;
+			}
+		}
+		return -1;
 	}
+	for (int j = 0; j < MAX_CG_TEXCOORD_ID; j++) {
+		if (glsl_bindings_map.texcoord_used[j] && !strcmp(glsl_bindings_map.texcoord_names[j], s)) {
+			return j;
+		}
+	}
+	return -1;
+}
+
+static int glsl_alloc_texcoord_bind(const char *s) {
+	const char *br = strchr(s, '[');
+	int count = br ? atoi(br + 1) : 1;
+	if (count < 1)
+		count = 1;
+	if (count > MAX_CG_TEXCOORD_ID)
+		count = MAX_CG_TEXCOORD_ID;
+	for (int j = 0; j <= MAX_CG_TEXCOORD_ID - count; j++) {
+		GLboolean ok = GL_TRUE;
+		for (int k = 0; k < count; k++) {
+			if (glsl_bindings_map.texcoord_used[j + k]) {
+				ok = GL_FALSE;
+				break;
+			}
+		}
+		if (ok) {
+			if (count == 1) {
+				glsl_bindings_map.texcoord_used[j] = GL_TRUE;
+				strncpy(glsl_bindings_map.texcoord_names[j], s, 63);
+				glsl_bindings_map.texcoord_names[j][63] = 0;
+			} else {
+				size_t base_len = (size_t)(br - s);
+				if (base_len > 56)
+					base_len = 56;
+				for (int k = 0; k < count; k++) {
+					glsl_bindings_map.texcoord_used[j + k] = GL_TRUE;
+					memcpy(glsl_bindings_map.texcoord_names[j + k], s, base_len);
+					sprintf(glsl_bindings_map.texcoord_names[j + k] + base_len, "[%d]", k);
+				}
+			}
+			return j;
+		}
+	}
+	return -1;
+}
+
+#define glsl_get_existing_texcoord_bind(idx, s) { idx = glsl_find_texcoord_bind(s); }
 	
 #define glsl_get_existing_color_bind(idx, s) \
 	for (int j = 0; j < MAX_CG_COLOR_ID; j++) { \
@@ -157,15 +213,7 @@ static GLboolean glsl_replace_marker_progressive(glsl_buffer *buf, GLsizei pream
 		} \
 	}
 
-#define glsl_reserve_texcoord_bind(idx, s) \
-	for (int j = 0; j < MAX_CG_TEXCOORD_ID; j++) { \
-		if (!glsl_bindings_map.texcoord_used[j]) { \
-			glsl_bindings_map.texcoord_used[j] = GL_TRUE; \
-			strcpy(glsl_bindings_map.texcoord_names[j], s); \
-			idx = j; \
-			break; \
-		} \
-	}
+#define glsl_reserve_texcoord_bind(idx, s) { idx = glsl_alloc_texcoord_bind(s); }
 	
 #define glsl_reserve_color_bind(idx, s) \
 	for (int j = 0; j < MAX_CG_COLOR_ID; j++) { \
@@ -1358,7 +1406,59 @@ LOOP_START:
 	return GL_TRUE;
 }
 
+static SceKernelLwMutexWork glsl_pp_mutex;
+static GLboolean glsl_pp_mutex_inited = GL_FALSE;
+
+GLboolean glsl_preprocess_shader(shader *s) {
+	if (!s || !s->is_glsl || !s->source || s->is_preprocessed)
+		return GL_TRUE;
+
+	if (!glsl_pp_mutex_inited) {
+		sceKernelCreateLwMutex(&glsl_pp_mutex, "glsl pp mutex", 0, 0, NULL);
+		glsl_pp_mutex_inited = GL_TRUE;
+	}
+
+	// Comment out version and extension directives in place (no 75 KB copy)
+	char *str = strstr(s->source, "#version");
+	if (str) {
+		str[0] = str[1] = '/';
+	}
+	str = strstr(s->source, "#extension");
+	while (str) {
+		str[0] = str[1] = '/';
+		str = strstr(str, "#extension");
+	}
+
+#if defined(DEBUG_GLSL_PREPROCESSOR) || defined(DEBUG_GLSL_TRANSLATOR)
+	vgl_log("%s:%d %s: GLSL translation input:\n\n%s\n\n", __FILE__, __LINE__, __func__, s->source);
+#endif
+
+	sceKernelLockLwMutex(&glsl_pp_mutex, 1, NULL);
+	char *out = glsl_preprocessor_run("full", s->source);
+	size_t out_len = out ? strlen(out) : 0;
+	char *pp = (char *)vglMalloc((uint32_t)(out_len + 1));
+	if (pp && out_len)
+		vgl_fast_memcpy(pp, out, out_len);
+	if (pp)
+		pp[out_len] = 0;
+	glsl_preprocessor_clean();
+	sceKernelUnlockLwMutex(&glsl_pp_mutex, 1);
+
+	if (!pp) {
+		vgl_error = GL_OUT_OF_MEMORY;
+		return GL_FALSE;
+	}
+
+	vgl_free(s->source);
+	s->source = pp;
+	s->size = (uint32_t)out_len;
+	s->is_preprocessed = GL_TRUE;
+	return GL_TRUE;
+}
+
 GLboolean glsl_translator_process(shader *s) {
+    if (!s->is_preprocessed && !glsl_preprocess_shader(s))
+        return GL_FALSE;
     char *original = s->source;
     char *input = NULL, *prepared = NULL, *final = NULL;
     glsl_buffer work_a = {};
@@ -1386,31 +1486,13 @@ GLboolean glsl_translator_process(shader *s) {
 #endif
 	if (s->type == GL_VERTEX_SHADER)
 		size += strlen("#define VGL_IS_VERTEX_SHADER\n");
-	
+
+	// Compact (~4.7 KB) scratch copy of already-preprocessed GLSL
 	input = vglMalloc(source_size);
 	if (!input) goto allocation_failed;
 	vgl_fast_memcpy(input, s->source, source_size - 1);
 	input[source_size - 1] = 0;
-	
-	// Nukeing version directive
-	char *str = strstr(input, "#version");
-	if (str) {
-		str[0] = str[1] = '/';
-	}
-	
-	// Nukeing extension directives
-	str = strstr(input, "#extension");
-	while (str) {
-		str[0] = str[1] = '/';
-		str = strstr(str, "#extension");
-	}
-
-#if defined(DEBUG_GLSL_PREPROCESSOR) || defined(DEBUG_GLSL_TRANSLATOR)
-	vgl_log("%s:%d %s: GLSL translation input:\n\n%s\n\n", __FILE__, __LINE__, __func__, input);
-#endif
-
-	char *out = glsl_preprocessor_run("full", input);
-	vgl_free(input); input = NULL;
+	char *out = input;
     /* An unused component alias must not rename unrelated shader locals. */
     char unused_swizzle_aliases[64];
     size += glsl_unused_swizzle_aliases(unused_swizzle_aliases, out);
@@ -1420,7 +1502,7 @@ GLboolean glsl_translator_process(shader *s) {
 	size += strlen(out);
 	
 	// Nukeing precision directives
-	str = strstr(out, "precision ");
+	char *str = strstr(out, "precision ");
 	while (str) {
 		str[0] = ' ';
 		str++;
@@ -1526,7 +1608,7 @@ GLboolean glsl_translator_process(shader *s) {
 	GLsizei preamble_size = strlen(s->source);
 	char *text = s->source + preamble_size;
 	strcat(s->source, out);
-	glsl_preprocessor_clean();
+	vgl_free(input); input = NULL;
 
 	switch (glsl_sema_mode) {
 		case VGL_MODE_SHADER_PAIR:

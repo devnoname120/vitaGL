@@ -250,10 +250,11 @@ uint32_t vgl_grow_cdram_floor = 10 * 1024 * 1024; // CDRAM left to the system (V
 static inline __attribute__((always_inline)) void heap_bounds(vglMemType type, uintptr_t addr, uintptr_t *lo, uintptr_t *hi) {
 #ifdef HAVE_GROW_POOL
 	if (type == VGL_MEM_BUDGET) {
-		for (int i = 0; i < grow_count; i++) {
-			if (addr >= grow_base[i] && addr < grow_end[i]) {
+		for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
+			uintptr_t g_end = __atomic_load_n(&grow_end[i], __ATOMIC_ACQUIRE);
+			if (g_end && addr >= grow_base[i] && addr < g_end) {
 				*lo = grow_base[i];
-				*hi = grow_end[i];
+				*hi = g_end;
 				return;
 			}
 		}
@@ -432,10 +433,12 @@ static tm_block_t *heap_blk_alloc(int32_t type, uint32_t size, uint32_t alignmen
 
 // Frees a previously allocated block
 static void heap_blk_free(uintptr_t base, vglMemType type) {
+	if ((uint32_t)type >= VGL_MEM_EXTERNAL)
+		return;
+	tm_lock_mutex(&tm_mutexes[type])
+
 	tm_block_t **slot = (tm_block_t **)(base - 4);
 	tm_block_t *block = *slot;
-	
-	tm_lock_mutex(&tm_mutexes[type])
 
 #ifndef SKIP_ERROR_HANDLING
 	if (!block || block->base + 4 != base) {
@@ -492,6 +495,9 @@ static void *heap_alloc_top(int32_t type, uint32_t size, uint32_t alignment);
 
 // Allocates memory from the requested heap type
 static void *heap_alloc(int32_t type, uint32_t size, uint32_t alignment) {
+	size = VGL_ALIGN(size, 4);
+	if (alignment < 4)
+		alignment = 4;
 #ifdef HAVE_TWO_ENDED_HEAP
 	if (size < VGL_SMALL_BLOCK_SIZE) {
 		void *top = heap_alloc_top(type, size, alignment);
@@ -513,6 +519,9 @@ static void *heap_alloc(int32_t type, uint32_t size, uint32_t alignment) {
 #ifdef HAVE_TWO_ENDED_HEAP
 // Allocates at the top end of the highest free block that fits (see heap_blk_alloc)
 static void *heap_alloc_top(int32_t type, uint32_t size, uint32_t alignment) {
+	size = VGL_ALIGN(size, 4);
+	if (alignment < 4)
+		alignment = 4;
 	uint32_t total = size + MIN_FREE_BLOCK_SIZE;
 	tm_lock_mutex(&tm_mutexes[type])
 	tm_block_t *best = NULL;
@@ -618,12 +627,17 @@ static GLboolean heap_blk_try_extend(vglMemType type, tm_block_t *block, uint32_
 
 // realloc equivalent for heap
 static void *heap_realloc(vglMemType type, void *ptr, uint32_t size) {
+	if ((uint32_t)type >= VGL_MEM_EXTERNAL)
+		return NULL;
+	size = VGL_ALIGN(size, 4);
 	// Check for memory corruption
 	uint32_t real_size = size + MIN_FREE_BLOCK_SIZE;
+	tm_lock_mutex(&tm_mutexes[type]);
 	tm_block_t **slot = (tm_block_t **)((uintptr_t)ptr - 4);
 	tm_block_t *block = *slot;
 #ifndef SKIP_ERROR_HANDLING
 	if (!block || block->base + 4 != (uintptr_t)ptr) {
+		tm_unlock_mutex(&tm_mutexes[type]);
 		vgl_log("%s:%d Corrupted block during realloc: 0x%08X!\n", __FILE__, __LINE__, (uintptr_t)ptr);
 		return NULL;
 	}
@@ -631,11 +645,12 @@ static void *heap_realloc(vglMemType type, void *ptr, uint32_t size) {
 
 	// If the block size is big enough to contain the new size, just return the block itself
 	if (real_size <= block->size) {
+		tm_unlock_mutex(&tm_mutexes[type]);
 		return ptr;
 	}
 
+	uint32_t old_blk_size = block->size;
 	// Attempt to merge nearby blocks to fullfill the request
-	tm_lock_mutex(&tm_mutexes[type]);
 	int extended = heap_blk_try_extend(type, block, real_size);
 	tm_unlock_mutex(&tm_mutexes[type]);
 	if (extended) {
@@ -645,7 +660,11 @@ static void *heap_realloc(vglMemType type, void *ptr, uint32_t size) {
 	// Everything failed, so alloc a new block of the requested size and move data on it
 	void *newptr = heap_alloc(type, size, MEM_ALIGNMENT);
 	if (newptr) {
-		vgl_fast_memcpy(newptr, ptr, block->size - 4);
+		uint32_t copy_size = old_blk_size > MIN_FREE_BLOCK_SIZE ? (old_blk_size - MIN_FREE_BLOCK_SIZE) : 0;
+		if (copy_size > size)
+			copy_size = size;
+		if (copy_size)
+			vgl_fast_memcpy(newptr, ptr, copy_size);
 		heap_blk_free((uintptr_t)ptr, type);
 	}
 	return newptr;
@@ -843,14 +862,32 @@ uint32_t vgl_grow_pool_bytes = 0; // OS memory added to the VGL_MEM_BUDGET pool 
 // Gives the grown pool's completely free extents back to the system; returns the bytes freed.
 // For an application that needs system memory itself (a large block) when vitaGL no longer
 // uses what it grew by
+#ifdef HAVE_TEX_CACHE
+void vgl_finish_for_tex_cache(void);
+#endif
+void vgl_gc_drain_after_finish(void);
+extern void vgl_mem_unmap_external_alias(void *base, uint32_t size) __attribute__((weak));
 uint32_t vgl_mem_shrink(void) {
 	uint32_t freed = 0;
-	if (grow_count > 0 && gxm_context)
+	void *free_bases[VGL_GROW_MAX_EXTENTS];
+	uint32_t free_sizes[VGL_GROW_MAX_EXTENTS];
+	int free_count = 0;
+	if (grow_count > 0 && gxm_context) {
+#ifdef HAVE_TEX_CACHE
+		vgl_finish_for_tex_cache();
+#else
 		sceGxmFinish(gxm_context);
+		vgl_transfer_wait();
+#endif
+		vgl_gc_drain_after_finish();
+	}
 	tm_lock_mutex(&grow_mutex)
 	tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
-	for (int i = grow_count - 1; i >= 0; i--) {
-		uint32_t size = grow_end[i] - grow_base[i];
+	for (int i = VGL_GROW_MAX_EXTENTS - 1; i >= 0; i--) {
+		uintptr_t g_end = grow_end[i];
+		if (!g_end)
+			continue;
+		uint32_t size = g_end - grow_base[i];
 		tm_block_t *b = tm_freelist[VGL_MEM_BUDGET];
 		while (b && !(b->base == grow_base[i] && b->size == size))
 			b = b->next;
@@ -865,21 +902,26 @@ uint32_t vgl_mem_shrink(void) {
 		tm_free[VGL_MEM_BUDGET] -= size;
 		heap_blk_release(b);
 		void *base = (void *)grow_base[i];
-		sceGxmUnmapMemory(base);
-		SceUID blk = sceKernelFindMemBlockByAddr(base, 0);
-		if (blk >= 0)
-			sceKernelFreeMemBlock(blk);
-		for (int j = i; j < grow_count - 1; j++) {
-			grow_base[j] = grow_base[j + 1];
-			grow_end[j] = grow_end[j + 1];
-		}
+		__atomic_store_n(&grow_end[i], (uintptr_t)0, __ATOMIC_RELEASE);
+		grow_base[i] = 0;
 		grow_count--;
-		mempool_size[VGL_MEM_BUDGET] -= size;
-		vgl_grow_pool_bytes -= size;
-		freed += size;
+		free_bases[free_count] = base;
+		free_sizes[free_count] = size;
+		free_count++;
 	}
 	tm_max_failed_alloc[VGL_MEM_BUDGET] = tm_free[VGL_MEM_BUDGET] + 1;
 	tm_unlock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
+	for (int k = 0; k < free_count; k++) {
+		if (vgl_mem_unmap_external_alias)
+			vgl_mem_unmap_external_alias(free_bases[k], free_sizes[k]);
+		sceGxmUnmapMemory(free_bases[k]);
+		SceUID blk = sceKernelFindMemBlockByAddr(free_bases[k], 0);
+		if (blk >= 0)
+			sceKernelFreeMemBlock(blk);
+		mempool_size[VGL_MEM_BUDGET] -= free_sizes[k];
+		vgl_grow_pool_bytes -= free_sizes[k];
+		freed += free_sizes[k];
+	}
 	tm_unlock_mutex(&grow_mutex)
 	return freed;
 }
@@ -887,7 +929,14 @@ uint32_t vgl_mem_shrink(void) {
 GLboolean vgl_mem_grow(size_t size) {
 	GLboolean res = GL_FALSE;
 	tm_lock_mutex(&grow_mutex)
-	if (grow_count < VGL_GROW_MAX_EXTENTS && size < 0x10000000) {
+	int slot = -1;
+	for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
+		if (grow_end[i] == 0) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot >= 0 && size < 0x10000000) {
 		uint32_t block_size = VGL_ALIGN(size + 64 * 1024, 1024 * 1024);
 		if (block_size < VGL_GROW_STEP)
 			block_size = VGL_GROW_STEP;
@@ -907,8 +956,8 @@ GLboolean vgl_mem_grow(size_t size) {
 		}
 		if (base) {
 			tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
-			grow_base[grow_count] = (uintptr_t)base;
-			grow_end[grow_count] = (uintptr_t)base + block_size;
+			grow_base[slot] = (uintptr_t)base;
+			__atomic_store_n(&grow_end[slot], (uintptr_t)base + block_size, __ATOMIC_RELEASE);
 			grow_count++;
 			heap_extend(VGL_MEM_BUDGET, base, block_size);
 			tm_unlock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
@@ -937,9 +986,12 @@ void vgl_mem_walk(vglMemType type, void (*block_cb)(void *ctx, uintptr_t base, u
 	}
 #ifdef HAVE_GROW_POOL
 	if (type == VGL_MEM_BUDGET)
-		for (int i = 0; i < grow_count; i++) {
-			lo[ranges] = grow_base[i];
-			hi[ranges++] = grow_end[i];
+		for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
+			uintptr_t g_end = __atomic_load_n(&grow_end[i], __ATOMIC_ACQUIRE);
+			if (g_end) {
+				lo[ranges] = grow_base[i];
+				hi[ranges++] = g_end;
+			}
 		}
 #endif
 	for (int r = 0; r < ranges; r++) {
@@ -969,8 +1021,9 @@ vglMemType vgl_mem_get_type_by_addr(void *addr) {
 	else if (addr >= mempool_addr[VGL_MEM_BUDGET] && addr < mempool_end[VGL_MEM_BUDGET])
 		return VGL_MEM_BUDGET;
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	for (int i = 0; i < grow_count; i++) {
-		if ((uintptr_t)addr >= grow_base[i] && (uintptr_t)addr < grow_end[i])
+	for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
+		uintptr_t g_end = __atomic_load_n(&grow_end[i], __ATOMIC_ACQUIRE);
+		if (g_end && (uintptr_t)addr >= grow_base[i] && (uintptr_t)addr < g_end)
 			return VGL_MEM_BUDGET;
 	}
 #endif
@@ -1054,7 +1107,11 @@ size_t vgl_mem_block_usable(void *ptr) {
 #endif
 
 size_t vgl_malloc_usable_size(void *ptr) {
+	if ((uintptr_t)ptr <= 1u)
+		return 0;
 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+	if (type == (vglMemType)-1)
+		type = VGL_MEM_EXTERNAL;
 	if (type == VGL_MEM_EXTERNAL)
 		return malloc_usable_size(ptr);
 #ifdef PHYCONT_ON_DEMAND
@@ -1075,12 +1132,14 @@ size_t vgl_malloc_usable_size(void *ptr) {
 }
 
 void vgl_free(void *ptr) {
-	if (!ptr)
+	if ((uintptr_t)ptr <= 1u)
 		return;
 
 	if (vgl_gc_release_spill_sentinel(ptr, vgl_free))
 		return;
 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+	if (type == (vglMemType)-1)
+		type = VGL_MEM_EXTERNAL;
 	if (type == VGL_MEM_EXTERNAL)
 #ifdef HAVE_WRAPPED_ALLOCATORS
 		__real_free(ptr);
@@ -1089,8 +1148,16 @@ void vgl_free(void *ptr) {
 #endif
 #ifdef PHYCONT_ON_DEMAND
 	else if (type == VGL_MEM_PHYCONT) {
+		if (vgl_mem_unmap_external_alias) {
+			SceKernelMemBlockInfo mb_info;
+			mb_info.size = sizeof(mb_info);
+			if (sceKernelGetMemBlockInfoByAddr(ptr, &mb_info) >= 0 && mb_info.mappedBase && mb_info.mappedSize)
+				vgl_mem_unmap_external_alias(mb_info.mappedBase, mb_info.mappedSize);
+		}
 		sceGxmUnmapMemory(ptr);
-		sceKernelFreeMemBlock(sceKernelFindMemBlockByAddr(ptr, 0));
+		SceUID blk = sceKernelFindMemBlockByAddr(ptr, 0);
+		if (blk >= 0)
+			sceKernelFreeMemBlock(blk);
 	}
 #endif
 #ifdef HAVE_CUSTOM_HEAP
@@ -1187,11 +1254,11 @@ void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
 }
 
 void *vgl_realloc(void *ptr, size_t size) {
-	if (!ptr) {
+	if ((uintptr_t)ptr <= 1u) {
 #ifdef HAVE_WRAPPED_ALLOCATORS
-		return __real_malloc(size);
+		return __real_memalign(MEM_ALIGNMENT, size);
 #else
-		return malloc(size);
+		return memalign(MEM_ALIGNMENT, size);
 #endif
 	}
 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
@@ -1203,11 +1270,25 @@ void *vgl_realloc(void *ptr, size_t size) {
 		type = VGL_MEM_EXTERNAL;
 #endif
 	if (type == VGL_MEM_EXTERNAL) {
+		size_t old_size = malloc_usable_size(ptr);
+		if (old_size >= size && (((uintptr_t)ptr & (MEM_ALIGNMENT - 1)) == 0))
+			return ptr;
 #ifdef HAVE_WRAPPED_ALLOCATORS
-		return __real_realloc(ptr, size);
+		void *res = __real_memalign(MEM_ALIGNMENT, size);
 #else
-		return realloc(ptr, size);
+		void *res = memalign(MEM_ALIGNMENT, size);
 #endif
+		if (res) {
+			size_t copy_size = old_size < size ? old_size : size;
+			if (copy_size)
+				vgl_fast_memcpy(res, ptr, copy_size);
+#ifdef HAVE_WRAPPED_ALLOCATORS
+			__real_free(ptr);
+#else
+			free(ptr);
+#endif
+		}
+		return res;
 	}
 #ifdef PHYCONT_ON_DEMAND
 	if (type == VGL_MEM_PHYCONT) {
