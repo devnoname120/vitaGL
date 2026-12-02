@@ -663,7 +663,7 @@ void scene_reset(void) {
 			vgl_depth_framebuffer_used(active_write_fb);
 #endif
 #ifdef HAVE_TEX_CACHE
-			if (active_write_fb->tex->last_frame == OBJ_CACHED && !vgl_tex_cache_restore(active_write_fb->tex))
+			if ((active_write_fb->tex->async_state || active_write_fb->tex->last_frame == OBJ_CACHED) && !vgl_tex_cache_restore(active_write_fb->tex))
 				return;
 			tex_cache_modified(active_write_fb->tex)
 #endif

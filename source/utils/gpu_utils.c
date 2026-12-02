@@ -242,7 +242,9 @@ static GLboolean tex_async_mode_loaded = GL_FALSE;
 
 #define PROXY_MAX_SLOTS 1024u
 #define PROXY_SLOT_BYTES 1024u /* 16x16 RGBA8 */
-static uint8_t *proxy_slab = NULL;
+#define PROXY_SLAB_SLOTS 64u   /* 64 KiB per chunked slab */
+#define PROXY_NUM_SLABS (PROXY_MAX_SLOTS / PROXY_SLAB_SLOTS)
+static uint8_t *proxy_slabs[PROXY_NUM_SLABS];
 static uint32_t proxy_bitmap[PROXY_MAX_SLOTS / 32u];
 
 #define ASYNC_Q_CAP 256u
@@ -252,7 +254,7 @@ typedef struct {
 	uint64_t where;
 } tex_async_req;
 
-#define ASYNC_READY_CAP 8u
+#define ASYNC_READY_CAP 4u
 typedef struct {
 	uint16_t tex_idx;
 	uint32_t gen;
@@ -283,19 +285,26 @@ static void tex_async_load_config(void) {
 	}
 }
 
+static inline uint8_t *proxy_slot_ptr(uint16_t slot) {
+	return proxy_slabs[slot / PROXY_SLAB_SLOTS] + (uint32_t)(slot % PROXY_SLAB_SLOTS) * PROXY_SLOT_BYTES;
+}
+
 static uint16_t proxy_alloc_slot(void) {
-	if (!proxy_slab) {
-		proxy_slab = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu(4096, PROXY_MAX_SLOTS * PROXY_SLOT_BYTES);
-		if (!proxy_slab)
-			return 0xFFFFu;
-	}
 	for (uint32_t w = 0; w < PROXY_MAX_SLOTS / 32u; w++) {
 		uint32_t inv = ~proxy_bitmap[w];
-		if (inv) {
-			uint32_t bit = (uint32_t)__builtin_ctz(inv);
-			proxy_bitmap[w] |= (1u << bit);
-			return (uint16_t)(w * 32u + bit);
+		if (!inv)
+			continue;
+		uint32_t bit = (uint32_t)__builtin_ctz(inv);
+		uint32_t slot = w * 32u + bit;
+		uint32_t slab_idx = slot / PROXY_SLAB_SLOTS;
+		if (!proxy_slabs[slab_idx]) {
+			/* Non-evicting pool allocation only: never recurse into vgl_tex_cache_evict. */
+			proxy_slabs[slab_idx] = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu_pools(4096, PROXY_SLAB_SLOTS * PROXY_SLOT_BYTES);
+			if (!proxy_slabs[slab_idx])
+				return 0xFFFFu;
 		}
+		proxy_bitmap[w] |= (1u << bit);
+		return (uint16_t)slot;
 	}
 	return 0xFFFFu;
 }
@@ -305,7 +314,7 @@ static void proxy_free_slot(uint16_t slot) {
 		proxy_bitmap[slot >> 5] &= ~(1u << (slot & 31u));
 }
 
-static GLboolean tex_build_proxy(texture *tex) {
+static GLboolean tex_extract_proxy_pixels(texture *tex, uint32_t *tmp_out, uint32_t *dim_out, SceGxmTextureFormat *fmt_out) {
 	if (!vgl_tex_async_mode || !tex->data)
 		return GL_FALSE;
 	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
@@ -318,19 +327,23 @@ static GLboolean tex_build_proxy(texture *tex) {
 	GLboolean is_rgba8 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8);
 	if (!is_pvrtc4 && !is_rgba8)
 		return GL_FALSE;
+	uint32_t dim = (vgl_tex_async_mode == 2) ? 4u : 16u;
+	if (is_pvrtc4) {
+		vgl_proxy_from_pvrtc4(tex->data, w, h, tmp_out, dim);
+	} else {
+		int is_swiz = (sceGxmTextureGetType(&tex->gxm_tex) != SCE_GXM_TEXTURE_LINEAR);
+		vgl_proxy_from_rgba8(tex->data, w, h, is_swiz, tmp_out, dim);
+	}
+	*dim_out = dim;
+	*fmt_out = is_rgba8 ? fmt : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+	return GL_TRUE;
+}
+
+static GLboolean tex_commit_proxy(texture *tex, const uint32_t *tmp, uint32_t dim, SceGxmTextureFormat proxy_fmt) {
 	uint16_t slot = proxy_alloc_slot();
 	if (slot == 0xFFFFu)
 		return GL_FALSE;
-	uint32_t *dst = (uint32_t *)(proxy_slab + (uint32_t)slot * PROXY_SLOT_BYTES);
-	uint32_t dim = (vgl_tex_async_mode == 2) ? 4u : 16u;
-	uint32_t tmp[16 * 16];
-	if (is_pvrtc4) {
-		vgl_proxy_from_pvrtc4(tex->data, w, h, tmp, dim);
-	} else {
-		int is_swiz = (sceGxmTextureGetType(&tex->gxm_tex) != SCE_GXM_TEXTURE_LINEAR);
-		vgl_proxy_from_rgba8(tex->data, w, h, is_swiz, tmp, dim);
-	}
-	SceGxmTextureFormat proxy_fmt = is_rgba8 ? fmt : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+	uint32_t *dst = (uint32_t *)proxy_slot_ptr(slot);
 	if (dim == 16u) {
 		vgl_fast_memcpy(dst, tmp, 16u * 16u * 4u);
 		if (sceGxmTextureInitLinear(&tex->proxy_gxm_tex, dst, proxy_fmt, 16u, 16u, 1u) < 0) {
@@ -364,20 +377,23 @@ static GLboolean tex_cache_read_fd(SceUID fd, uint64_t where, uint8_t *dst, uint
 		return GL_FALSE;
 	off += (SceOff)sizeof(hdr);
 	if (hdr.magic == TEX_PACK_MAGIC_RAW && hdr.payload == orig_size) {
-		uint8_t local_bounce[64 * 1024];
 		for (uint32_t done = 0; done < orig_size;) {
 			if (gen_ptr && __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) != expect_gen)
 				return GL_FALSE;
-			uint32_t part = orig_size - done < 65536u ? orig_size - done : 65536u;
 			if (dst_is_uncached) {
-				if (sceIoPread(fd, local_bounce, part, off + done) != (int)part)
+				uint32_t part = orig_size - done < (uint32_t)sizeof(tex_cache_bounce)
+					? orig_size - done
+					: (uint32_t)sizeof(tex_cache_bounce);
+				if (sceIoPread(fd, tex_cache_bounce, part, off + done) != (int)part)
 					return GL_FALSE;
-				vgl_fast_memcpy(dst + done, local_bounce, part);
+				vgl_fast_memcpy(dst + done, tex_cache_bounce, part);
+				done += part;
 			} else {
+				uint32_t part = orig_size - done < 65536u ? orig_size - done : 65536u;
 				if (sceIoPread(fd, dst + done, part, off + done) != (int)part)
 					return GL_FALSE;
+				done += part;
 			}
-			done += part;
 		}
 		return GL_TRUE;
 	}
@@ -590,6 +606,8 @@ static GLboolean tex_cache_open(void) {
 	sprintf(pack_name, "%s/textures_v2.pak", vgl_file_cache_path);
 	sprintf(index_name, "%s/textures_v2.idx", vgl_file_cache_path);
 	tex_async_load_config();
+	if (vgl_tex_async_mode && !proxy_slabs[0])
+		proxy_slabs[0] = (uint8_t *)gpu_alloc_mapped_aligned_for_gpu_pools(4096, PROXY_SLAB_SLOTS * PROXY_SLOT_BYTES);
 	SceUID pack = sceIoOpen(pack_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
 	SceUID index = sceIoOpen(index_name, SCE_O_CREAT | SCE_O_RDWR, 0777);
 	if (pack < 0 || index < 0) {
@@ -656,7 +674,7 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 	tex_pack_hdr hdr = {TEX_PACK_MAGIC_RAW, size};
 	const void *payload_ptr = data;
 	uint8_t *lz4_buf = NULL;
-	if (compress && size >= 16384u && size <= (4u << 20)) {
+	if (compress && size >= 16384u && size <= (1u << 20)) {
 		uint32_t max_out = size - 64u;
 		uint8_t *src_cached = (uint8_t *)malloc(size);
 		lz4_buf = (uint8_t *)malloc(max_out);
@@ -740,10 +758,14 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 		return 0;
 	}
 	vgl_tex_cache_unlink(tex);
-	GLboolean has_proxy = tex_build_proxy(tex);
+	uint32_t proxy_tmp[16 * 16];
+	uint32_t proxy_dim = 0;
+	SceGxmTextureFormat proxy_fmt = 0;
+	GLboolean want_proxy = tex_extract_proxy_pixels(tex, proxy_tmp, &proxy_dim, &proxy_fmt);
 	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
 	vgl_free(tex->data);
 	tex->data = (void *)1;
+	GLboolean has_proxy = want_proxy && tex_commit_proxy(tex, proxy_tmp, proxy_dim, proxy_fmt);
 	{
 		extern void *vgl_mem_vram_base(void);
 		void *safe_base = vgl_mem_vram_base();
