@@ -759,6 +759,7 @@ int vgl_index_opt_transform(vgl_io_transform *t);
 extern int32_t vgl_index_opt_runs;
 extern uint32_t vgl_index_opt_run[][2];
 #endif
+GLboolean vgl_is_scene_open(void);
 #ifdef HAVE_INDEX_REORDER
 // index_opt.c: reordered copy of a static triangle-list index range (or src)
 const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t count, const uint16_t *src);

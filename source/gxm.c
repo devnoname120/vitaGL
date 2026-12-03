@@ -1096,6 +1096,10 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 #endif
 }
 
+GLboolean vgl_is_scene_open(void) {
+	return (needs_end_scene || !needs_scene_reset) ? GL_TRUE : GL_FALSE;
+}
+
 #ifdef HAVE_TEX_CACHE
 void vgl_finish_for_tex_cache(void) {
 	if (needs_end_scene) {

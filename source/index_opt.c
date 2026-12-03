@@ -118,12 +118,15 @@ static uint32_t *s_off, *s_stamp, *s_tris;
 static uint16_t *s_live, *s_copy;
 static uint8_t *s_done;
 static uint32_t s_vcap, s_icap;
+static int io_in_build;
 
 GLboolean vgl_index_opt_has_entries(void) {
-	return (io_entries != 0 || s_vcap != 0 || s_icap != 0) ? GL_TRUE : GL_FALSE;
+	return (!io_in_build && (io_entries != 0 || s_vcap != 0 || s_icap != 0)) ? GL_TRUE : GL_FALSE;
 }
 
 void vgl_index_opt_flush(void) {
+	if (io_in_build)
+		return;
 	io_flush();
 	free(s_off); s_off = NULL;
 	free(s_stamp); s_stamp = NULL;
@@ -144,8 +147,12 @@ static int io_reserve(uint32_t span, uint32_t count) {
 		s_stamp = malloc(span * 4);
 		s_live = malloc(span * 2);
 		s_vcap = (s_off && s_stamp && s_live) ? span : 0;
-		if (!s_vcap)
+		if (!s_vcap) {
+			free(s_off); s_off = NULL;
+			free(s_stamp); s_stamp = NULL;
+			free(s_live); s_live = NULL;
 			return 0;
+		}
 	}
 	if (count > s_icap) {
 		free(s_tris);
@@ -155,8 +162,12 @@ static int io_reserve(uint32_t span, uint32_t count) {
 		s_copy = malloc(count * 2);
 		s_done = malloc(count / 3 + 1);
 		s_icap = (s_tris && s_copy && s_done) ? count : 0;
-		if (!s_icap)
+		if (!s_icap) {
+			free(s_tris); s_tris = NULL;
+			free(s_copy); s_copy = NULL;
+			free(s_done); s_done = NULL;
 			return 0;
+		}
 	}
 	return 1;
 }
@@ -487,7 +498,7 @@ static void io_cull(const io_entry *e, const vgl_io_transform *t) {
 }
 #endif
 
-static void io_build(io_entry *e, const uint16_t *src, uint32_t count, int fifo, const void *transform) {
+static void io_build_inner(io_entry *e, const uint16_t *src, uint32_t count, int fifo, const void *transform) {
 	e->orig_misses = e->misses = count;
 	e->opt = NULL;
 	if (!io_reserve(0, count))
@@ -553,6 +564,12 @@ static void io_build(io_entry *e, const uint16_t *src, uint32_t count, int fifo,
 	e->opt = out;
 	io_bytes += count * 2u;
 	io_stats[4]++;
+}
+
+static void io_build(io_entry *e, const uint16_t *src, uint32_t count, int fifo, const void *transform) {
+	io_in_build = 1;
+	io_build_inner(e, src, count, fifo, transform);
+	io_in_build = 0;
 }
 
 const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t count, const uint16_t *src) {

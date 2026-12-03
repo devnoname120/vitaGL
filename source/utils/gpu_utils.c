@@ -1259,12 +1259,13 @@ uint32_t vgl_gc_before_extra_mem_runs = 0; // Times the pools were full with fre
 uint32_t vgl_gc_before_extra_mem_hits = 0; // Times a collection made room in the pools
 
 static void *gpu_alloc_mapped_aligned_after_gc(size_t alignment, size_t size, GLboolean for_gpu) {
-	if (!gc_has_pending())
+	const int max_cycles = vgl_is_scene_open() ? (FRAME_PURGE_FREQ - 1) : FRAME_PURGE_FREQ;
+	if (max_cycles <= 0 || !gc_has_pending())
 		return NULL;
 	vgl_gc_before_extra_mem_runs++;
 	sceGxmFinish(gxm_context);
 	vgl_transfer_wait();
-	for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+	for (int i = 0; i < max_cycles; i++) {
 		gc_run_cycle();
 		void *res = for_gpu ? gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size) : gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
 		if (res) {
@@ -1322,7 +1323,7 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 #endif
 #endif
 #ifdef HAVE_INDEX_REORDER
-	if (vgl_index_opt_has_entries()) {
+	if (!vgl_is_scene_open() && vgl_index_opt_has_entries()) {
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
 		vgl_index_opt_flush();
@@ -1408,7 +1409,7 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 #endif
 #endif
 #ifdef HAVE_INDEX_REORDER
-	if (vgl_index_opt_has_entries()) {
+	if (!vgl_is_scene_open() && vgl_index_opt_has_entries()) {
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
 		vgl_index_opt_flush();
