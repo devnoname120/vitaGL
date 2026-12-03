@@ -238,7 +238,7 @@ static int grow_count = 0;
 #ifndef HAVE_SINGLE_THREADED_GC
 static SceKernelLwMutexWork grow_mutex;
 #endif
-uint32_t vgl_grow_user_floor = 4 * 1024 * 1024; // User memory left to the system and the application
+uint32_t vgl_grow_user_floor = 6 * 1024 * 1024; // User memory left to the system and the application
 uint32_t vgl_grow_cdram_floor = 2 * 1024 * 1024; // CDRAM left to the system
 #endif
 
@@ -944,10 +944,10 @@ GLboolean vgl_mem_grow(size_t size) {
 		info.size = sizeof(SceKernelFreeMemorySizeInfo);
 		SceUID blk = -1;
 		if (sceKernelGetFreeMemorySize(&info) >= 0) {
-			if (info.size_user > 0 && (uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
-				blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
-			if (blk < 0 && info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor)
+			if (info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor)
 				blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
+			if (blk < 0 && info.size_user > 0 && (uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
+				blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
 		}
 		void *base = NULL;
 		if (blk >= 0 && (sceKernelGetMemBlockBase(blk, &base) < 0 || !base || sceGxmMapMemory(base, block_size, SCE_GXM_MEMORY_ATTRIB_RW) < 0)) {

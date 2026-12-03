@@ -150,8 +150,6 @@ static inline void *vgl_extra_mem_alloc(size_t alignment, size_t size) {
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
-	if (!res)
-		res = vgl_extra_mem_alloc(alignment, size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	if (!res) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
@@ -159,13 +157,13 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 	}
 #endif
+	if (!res)
+		res = vgl_extra_mem_alloc(alignment, size);
 	return res;
 }
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
-	if (!res)
-		res = vgl_extra_mem_alloc(alignment, size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	if (!res) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
@@ -173,6 +171,8 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 	}
 #endif
+	if (!res)
+		res = vgl_extra_mem_alloc(alignment, size);
 	return res;
 }
 
@@ -476,11 +476,14 @@ static GLboolean tex_cache_read_fd(SceUID fd, uint64_t where, uint8_t *dst, uint
 	return GL_FALSE;
 }
 
+static uint32_t async_sema_pending = 0;
+
 static int tex_async_worker_main(SceSize args, void *argp) {
 	(void)args;
 	(void)argp;
 	for (;;) {
 		sceKernelWaitSema(async_sema, 1, NULL);
+		__atomic_store_n(&async_sema_pending, 0u, __ATOMIC_SEQ_CST);
 		for (;;) {
 			uint32_t tail = __atomic_load_n(&async_req_tail, __ATOMIC_RELAXED);
 			uint32_t head = __atomic_load_n(&async_req_head, __ATOMIC_ACQUIRE);
@@ -564,8 +567,9 @@ void vgl_tex_async_request(texture *tex) {
 	r->gen = tex->async_gen;
 	r->where = tex->hash;
 	tex->async_state = 2;
-	__atomic_store_n(&async_req_head, head + 1u, __ATOMIC_RELEASE);
-	sceKernelSignalSema(async_sema, 1);
+	__atomic_store_n(&async_req_head, head + 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_exchange_n(&async_sema_pending, 1u, __ATOMIC_SEQ_CST) == 0u)
+		sceKernelSignalSema(async_sema, 1);
 }
 
 void vgl_tex_async_cancel(texture *tex) {
