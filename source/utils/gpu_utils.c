@@ -22,6 +22,7 @@
  */
 
 #include "../shared.h"
+#include <malloc.h>
 #ifdef HAVE_DEPTH_TEXTURES
 #include "../depth_texture.h"
 #endif
@@ -128,8 +129,29 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
+#define VGL_EXTRA_MEM_HEAP_RESERVE (5u * 1024u * 1024u)
+static inline void *vgl_extra_mem_alloc(size_t alignment, size_t size) {
+	if (!use_extra_mem)
+		return NULL;
+	size_t total = vgl_mem_get_total_space(VGL_MEM_EXTERNAL);
+	if (total > VGL_EXTRA_MEM_HEAP_RESERVE) {
+		struct mallinfo mi = mallinfo();
+		size_t used = (size_t)(uint32_t)mi.uordblks;
+		if (used + size + VGL_EXTRA_MEM_HEAP_RESERVE > total)
+			return NULL;
+	}
+	void *res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+	if (res) {
+		vgl_extra_mem_allocs++;
+		vgl_extra_mem_bytes += size;
+	}
+	return res;
+}
+
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
+	if (!res)
+		res = vgl_extra_mem_alloc(alignment, size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	if (!res) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
@@ -137,18 +159,13 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 	}
 #endif
-	if (!res && use_extra_mem) {
-		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
-		if (res) {
-			vgl_extra_mem_allocs++;
-			vgl_extra_mem_bytes += size;
-		}
-	}
 	return res;
 }
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
+	if (!res)
+		res = vgl_extra_mem_alloc(alignment, size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	if (!res) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
@@ -156,13 +173,6 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 	}
 #endif
-	if (!res && use_extra_mem) {
-		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
-		if (res) {
-			vgl_extra_mem_allocs++;
-			vgl_extra_mem_bytes += size;
-		}
-	}
 	return res;
 }
 
@@ -1516,7 +1526,7 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 	void *res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
 	if (res)
 		return res;
-	if (gc_has_pending()) {
+	if (!vgl_is_scene_open() && gc_has_pending()) {
 		vgl_gc_before_extra_mem_runs++;
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
