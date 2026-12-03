@@ -150,6 +150,8 @@ static inline void *vgl_extra_mem_alloc(size_t alignment, size_t size) {
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
+	if (!res)
+		res = vgl_extra_mem_alloc(alignment, size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	if (!res) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
@@ -157,13 +159,13 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 	}
 #endif
-	if (!res)
-		res = vgl_extra_mem_alloc(alignment, size);
 	return res;
 }
 
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
+	if (!res)
+		res = vgl_extra_mem_alloc(alignment, size);
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	if (!res) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
@@ -171,8 +173,6 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 	}
 #endif
-	if (!res)
-		res = vgl_extra_mem_alloc(alignment, size);
 	return res;
 }
 
@@ -533,6 +533,23 @@ static int tex_async_worker_main(SceSize args, void *argp) {
 	return 0;
 }
 
+static SceKernelLwMutexWork async_req_mutex;
+static uint32_t async_req_mutex_state = 0;
+
+static void async_req_lock(void) {
+	if (__atomic_load_n(&async_req_mutex_state, __ATOMIC_ACQUIRE) != 2u) {
+		uint32_t expected = 0u;
+		if (__atomic_compare_exchange_n(&async_req_mutex_state, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			sceKernelCreateLwMutex(&async_req_mutex, "vgl tex async q", 0, 0, NULL);
+			__atomic_store_n(&async_req_mutex_state, 2u, __ATOMIC_RELEASE);
+		} else {
+			while (__atomic_load_n(&async_req_mutex_state, __ATOMIC_ACQUIRE) != 2u)
+				sceKernelDelayThread(10);
+		}
+	}
+	sceKernelLockLwMutex(&async_req_mutex, 1, NULL);
+}
+
 static void tex_async_ensure_worker(void) {
 	if (async_thread >= 0)
 		return;
@@ -553,21 +570,30 @@ void vgl_tex_async_request(texture *tex) {
 	uint32_t cooldown = 240u + ((uint32_t)(tex - texture_slots) & 63u);
 	if (tex->upload_frame && vgl_framecount >= tex->upload_frame && vgl_framecount - tex->upload_frame < cooldown)
 		return;
+	async_req_lock();
+	if (tex->async_state != 1) {
+		sceKernelUnlockLwMutex(&async_req_mutex, 1);
+		return;
+	}
 	tex_async_ensure_worker();
 	if (async_thread < 0) {
+		sceKernelUnlockLwMutex(&async_req_mutex, 1);
 		vgl_tex_cache_restore(tex);
 		return;
 	}
 	uint32_t head = __atomic_load_n(&async_req_head, __ATOMIC_RELAXED);
 	uint32_t tail = __atomic_load_n(&async_req_tail, __ATOMIC_ACQUIRE);
-	if (head - tail >= ASYNC_Q_CAP)
+	if (head - tail >= ASYNC_Q_CAP) {
+		sceKernelUnlockLwMutex(&async_req_mutex, 1);
 		return; /* Will re-request on next frame */
+	}
 	tex_async_req *r = &async_req_q[head & (ASYNC_Q_CAP - 1u)];
 	r->tex_idx = (uint16_t)(tex - texture_slots);
 	r->gen = tex->async_gen;
 	r->where = tex->hash;
 	tex->async_state = 2;
 	__atomic_store_n(&async_req_head, head + 1u, __ATOMIC_SEQ_CST);
+	sceKernelUnlockLwMutex(&async_req_mutex, 1);
 	if (__atomic_exchange_n(&async_sema_pending, 1u, __ATOMIC_SEQ_CST) == 0u)
 		sceKernelSignalSema(async_sema, 1);
 }

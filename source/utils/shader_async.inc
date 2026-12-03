@@ -685,6 +685,8 @@ static void shd_free_job_payloads(shd_async_job *j) {
 	j->out_pow1_size = 0;
 }
 
+static uint32_t shd_wake_pending = 0;
+
 static int shd_worker_main(SceSize args, void *argp) {
 	(void)args;
 	(void)argp;
@@ -692,30 +694,32 @@ static int shd_worker_main(SceSize args, void *argp) {
 
 	for (;;) {
 		sceKernelWaitSema(shd_work_sema, 1, NULL);
+		__atomic_store_n(&shd_wake_pending, 0u, __ATOMIC_SEQ_CST);
 
-		/* Pick highest-priority queued job */
-		int best = -1;
-		sceKernelLockLwMutex(&shd_q_mutex, 1, NULL);
-		for (int i = 0; i < (int)SHD_ASYNC_MAX_JOBS; i++) {
-			if (shd_jobs[i].state == 1) {
-				if (shd_jobs[i].cancelled) {
-					shd_free_job_payloads(&shd_jobs[i]);
-					shd_jobs[i].state = 0;
-					continue;
-				}
-				if (best < 0 || shd_jobs[i].priority > shd_jobs[best].priority) {
-					best = i;
-					if (shd_jobs[i].priority)
-						break;
+		for (;;) {
+			/* Pick highest-priority queued job */
+			int best = -1;
+			sceKernelLockLwMutex(&shd_q_mutex, 1, NULL);
+			for (int i = 0; i < (int)SHD_ASYNC_MAX_JOBS; i++) {
+				if (shd_jobs[i].state == 1) {
+					if (shd_jobs[i].cancelled) {
+						shd_free_job_payloads(&shd_jobs[i]);
+						shd_jobs[i].state = 0;
+						continue;
+					}
+					if (best < 0 || shd_jobs[i].priority > shd_jobs[best].priority) {
+						best = i;
+						if (shd_jobs[i].priority)
+							break;
+					}
 				}
 			}
-		}
-		if (best >= 0)
-			shd_jobs[best].state = 2;
-		sceKernelUnlockLwMutex(&shd_q_mutex, 1);
+			if (best >= 0)
+				shd_jobs[best].state = 2;
+			sceKernelUnlockLwMutex(&shd_q_mutex, 1);
 
-		if (best < 0)
-			continue;
+			if (best < 0)
+				break;
 
 		shd_async_job *j = &shd_jobs[best];
 		uint32_t gxp_sz = j->cg_size;
@@ -826,6 +830,7 @@ static int shd_worker_main(SceSize args, void *argp) {
 		}
 		sceKernelUnlockLwMutex(&shd_q_mutex, 1);
 		sceKernelSetEventFlag(shd_done_evf, 1u);
+		}
 	}
 	return 0;
 }
@@ -923,7 +928,8 @@ static GLboolean shd_async_enqueue(shader *s, char *pow1_text, const shd_decl_in
 	if (pow1_text)
 		vgl_free(pow1_text);
 
-	sceKernelSignalSema(shd_work_sema, 1);
+	if (__atomic_exchange_n(&shd_wake_pending, 1u, __ATOMIC_SEQ_CST) == 0u)
+		sceKernelSignalSema(shd_work_sema, 1);
 	return GL_TRUE;
 }
 
