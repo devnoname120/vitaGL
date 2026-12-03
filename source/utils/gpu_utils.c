@@ -851,7 +851,11 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	return size;
 }
 
+static uint32_t tex_cache_empty_frame = UINT32_MAX, tex_cache_empty_seq = UINT32_MAX;
+
 uint32_t vgl_tex_cache_evict(uint32_t bytes) {
+	if (!tex_cache_idle && vgl_framecount == tex_cache_empty_frame && tex_cache_upload_seq == tex_cache_empty_seq)
+		return 0;
 	uint32_t freed = 0;
 	uint32_t start = sceKernelGetProcessTimeLow();
 	for (int pass = 0; pass < TEX_CACHE_PASSES && freed < bytes; pass++) {
@@ -867,6 +871,10 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 		vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
 	// Fell short: where the rest of the texture memory is, for the application's diagnostics
 	if (freed < bytes) {
+		if (!freed && !tex_cache_idle) {
+			tex_cache_empty_frame = vgl_framecount;
+			tex_cache_empty_seq = tex_cache_upload_seq;
+		}
 		vgl_tex_cache_census(vgl_tex_cache_short_census);
 		vgl_tex_cache_short_census[9] = bytes >> 10;
 		vgl_tex_cache_short_census[10] = freed >> 10;
@@ -998,6 +1006,8 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 		tex_cache_addrs[tex_cache_addr_count].base = (uintptr_t)tex->data - 4; // custom heap block header
 		tex_cache_addrs[tex_cache_addr_count++].tex = tex;
 	}
+	if (!tex_cache_addr_count)
+		return UINT32_MAX;
 	qsort(tex_cache_addrs, tex_cache_addr_count, sizeof(tex_cache_addr), tex_cache_addr_cmp);
 	tex_cache_window *w = &tex_cache_win;
 	w->need = size + 4096 + 16; // alignment and the block's header and footer
@@ -1259,9 +1269,9 @@ uint32_t vgl_gc_before_extra_mem_runs = 0; // Times the pools were full with fre
 uint32_t vgl_gc_before_extra_mem_hits = 0; // Times a collection made room in the pools
 
 static void *gpu_alloc_mapped_aligned_after_gc(size_t alignment, size_t size, GLboolean for_gpu) {
-	const int max_cycles = vgl_is_scene_open() ? (FRAME_PURGE_FREQ - 1) : FRAME_PURGE_FREQ;
-	if (max_cycles <= 0 || !gc_has_pending())
+	if (vgl_is_scene_open() || !gc_has_pending())
 		return NULL;
+	const int max_cycles = FRAME_PURGE_FREQ;
 	vgl_gc_before_extra_mem_runs++;
 	sceGxmFinish(gxm_context);
 	vgl_transfer_wait();
