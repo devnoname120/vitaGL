@@ -937,32 +937,55 @@ GLboolean vgl_mem_grow(size_t size) {
 		}
 	}
 	if (slot >= 0 && size < 0x10000000) {
+		uint32_t min_block = VGL_ALIGN(size + 16 * 1024, 256 * 1024);
 		uint32_t block_size = VGL_ALIGN(size + 64 * 1024, 1024 * 1024);
 		if (block_size < VGL_GROW_STEP)
 			block_size = VGL_GROW_STEP;
+		uint32_t alloc_size = block_size;
 		SceKernelFreeMemorySizeInfo info;
 		info.size = sizeof(SceKernelFreeMemorySizeInfo);
 		SceUID blk = -1;
 		if (sceKernelGetFreeMemorySize(&info) >= 0) {
-			if (info.size_user > 0 && (uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
-				blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
-			if (blk < 0 && info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor)
+			static const uint32_t steps[] = {2 * 1024 * 1024, 1024 * 1024, 512 * 1024};
+			if (info.size_user > 0) {
+				if (block_size > VGL_GROW_STEP) {
+					if ((uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
+						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
+				} else {
+					for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+						uint32_t step = steps[s];
+						if (step < min_block)
+							break;
+						if ((uint32_t)info.size_user < step + vgl_grow_user_floor)
+							continue;
+						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, step, NULL);
+						if (blk >= 0) {
+							alloc_size = step;
+							break;
+						}
+					}
+				}
+			}
+			if (blk < 0 && info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor) {
 				blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
+				if (blk >= 0)
+					alloc_size = block_size;
+			}
 		}
 		void *base = NULL;
-		if (blk >= 0 && (sceKernelGetMemBlockBase(blk, &base) < 0 || !base || sceGxmMapMemory(base, block_size, SCE_GXM_MEMORY_ATTRIB_RW) < 0)) {
+		if (blk >= 0 && (sceKernelGetMemBlockBase(blk, &base) < 0 || !base || sceGxmMapMemory(base, alloc_size, SCE_GXM_MEMORY_ATTRIB_RW) < 0)) {
 			sceKernelFreeMemBlock(blk);
 			base = NULL;
 		}
 		if (base) {
 			tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
 			grow_base[slot] = (uintptr_t)base;
-			__atomic_store_n(&grow_end[slot], (uintptr_t)base + block_size, __ATOMIC_RELEASE);
+			__atomic_store_n(&grow_end[slot], (uintptr_t)base + alloc_size, __ATOMIC_RELEASE);
 			grow_count++;
-			heap_extend(VGL_MEM_BUDGET, base, block_size);
+			heap_extend(VGL_MEM_BUDGET, base, alloc_size);
 			tm_unlock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
-			mempool_size[VGL_MEM_BUDGET] += block_size;
-			vgl_grow_pool_bytes += block_size;
+			mempool_size[VGL_MEM_BUDGET] += alloc_size;
+			vgl_grow_pool_bytes += alloc_size;
 			res = GL_TRUE;
 		}
 	}
