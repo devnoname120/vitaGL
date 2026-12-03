@@ -526,11 +526,15 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
 #endif
 		gpu_buf->ptr = gpu_buf->alloc_func(size);	
 
-#ifndef SKIP_ERROR_HANDLING
 	if (!gpu_buf->ptr) {
+		gpu_buf->size = 0;
+		gpu_buf->last_frame = OBJ_NOT_USED;
+#ifndef SKIP_ERROR_HANDLING
 		SET_GL_ERROR(GL_OUT_OF_MEMORY)
-	}
+#else
+		return;
 #endif
+	}
 
 	gpu_buf->size = size;
 	gpu_buf->last_frame = OBJ_NOT_USED;
@@ -580,6 +584,9 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
 	}
 #endif
 
+	if (!gpu_buf || !gpu_buf->ptr || offset < 0 || size <= 0 || (size_t)offset + (size_t)size > gpu_buf->size)
+		return;
+
 #ifndef BUFFERS_SPEEDHACK
 	// Allocating a new buffer
 	if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
@@ -589,12 +596,12 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
 		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
 #endif
 
-#ifdef LOG_ERRORS
 		if (!ptr) {
+#ifdef LOG_ERRORS
 			vgl_log("%s:%d glBufferSubData failed to alloc a buffer of %ld bytes. Buffer content won't be updated.\n", __FILE__, __LINE__, gpu_buf->size);
+#endif
 			return;
 		}
-#endif
 
 		// Copying up previous data combined to modified data
 		if (offset > 0)
@@ -659,6 +666,9 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
 	}
 #endif
 
+	if (!gpu_buf || !gpu_buf->ptr || !gpu_buf->size)
+		return NULL;
+
 	/* A previous draw may still read this store. Preserve unwritten bytes in
 	 * a new store instead of racing the GPU or stalling every streamed map. */
 	if (gpu_buf->last_frame != OBJ_NOT_USED &&
@@ -713,6 +723,9 @@ inline void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr le
 		SET_GL_ERROR_WITH_RET(GL_INVALID_VALUE, NULL)
 	}
 #endif
+
+	if (!gpu_buf || !gpu_buf->ptr || !gpu_buf->size || offset < 0 || length < 0 || (size_t)offset + (size_t)length > gpu_buf->size)
+		return NULL;
 
 	// FIXME: Current implementation doesn't take into account 'last_frame' state
 	gpu_buf->mapped = GL_TRUE;

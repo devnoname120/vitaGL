@@ -1172,7 +1172,10 @@ static void wait_gc_cycles(void) {
 }
 
 #endif
+GLboolean vgl_is_scene_open(void);
 void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+	if (vgl_is_scene_open())
+		return NULL;
 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
 	unsafe_allocator_counter++;
 	if (unsafe_allocator_counter == 1) {
@@ -1207,6 +1210,8 @@ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
 }
 
 void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
+	if (vgl_is_scene_open())
+		return NULL;
 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
 	unsafe_allocator_counter++;
 	if (unsafe_allocator_counter == 1) {

@@ -80,10 +80,11 @@ char vgl_file_cache_path[256];
 	attributes[i].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
 
 #ifdef SAFER_DRAW_SPEEDHACK
-#define handle_unpacked_attrib(first, count) \
+#define handle_unpacked_attrib_ret(first, count, ret_stmt) \
 	if (cur_vao->vertex_attrib_state & (1 << attr_idx)) { \
 		if (cur_vao->vertex_attrib_vbo[attr_idx]) { \
 			vbo *gpu_buf = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx]; \
+			if (!gpu_buf->ptr) { ret_stmt; } \
 			ptrs[i] = (uint8_t *)gpu_buf->ptr + cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride; \
 			gpu_buf->last_frame = vgl_framecount; \
 			attributes[i].offset = 0; \
@@ -92,6 +93,7 @@ char vgl_file_cache_path[256];
 				ptrs[i] = (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride; \
 			} else { \
 				ptrs[i] = gpu_alloc_mapped_temp(count * streams[i].stride); \
+				if (!ptrs[i]) { ret_stmt; } \
 				vgl_draw_copy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
 				attributes[i].offset = 0; \
 			} \
@@ -100,15 +102,17 @@ char vgl_file_cache_path[256];
 		disable_draw_attrib(i) \
 	}
 #else
-#define handle_unpacked_attrib(first, count) \
+#define handle_unpacked_attrib_ret(first, count, ret_stmt) \
 	if (cur_vao->vertex_attrib_state & (1 << attr_idx)) { \
 		if (cur_vao->vertex_attrib_vbo[attr_idx]) { \
 			vbo *gpu_buf = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx]; \
+			if (!gpu_buf->ptr) { ret_stmt; } \
 			ptrs[i] = (uint8_t *)gpu_buf->ptr + cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride; \
 			gpu_buf->last_frame = vgl_framecount; \
 			attributes[i].offset = 0; \
 		} else { \
 			ptrs[i] = gpu_alloc_mapped_temp(count * streams[i].stride); \
+			if (!ptrs[i]) { ret_stmt; } \
 			vgl_draw_copy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
 			attributes[i].offset = 0; \
 		} \
@@ -116,6 +120,7 @@ char vgl_file_cache_path[256];
 		disable_draw_attrib(i) \
 	}
 #endif
+#define handle_unpacked_attrib(first, count) handle_unpacked_attrib_ret(first, count, return GL_FALSE)
 
 #define handle_speedhack_attrib() \
 	for (int i = 0; i < p->attr_num; i++) { \
@@ -511,7 +516,7 @@ static inline __attribute__((always_inline)) void vertex_layout_cache_insert(pro
 	entry->vprog = p->vprog;
 }
 
-static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(program *p, GLboolean is_packed,
+static inline __attribute__((always_inline)) GLboolean vertex_layout_setup_ptrs(program *p, GLboolean is_packed,
 	uint32_t first, uint32_t packed_count, uint32_t unpacked_count, void **ptrs) {
 	uint8_t first_attr_idx = p->attr_map[0];
 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[first_attr_idx];
@@ -519,6 +524,8 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
 	if (is_packed) {
 		uint32_t stride = cur_vao->vertex_stream_config[first_attr_idx].stride;
 		if (target_vbo) {
+			if (!target_vbo->ptr)
+				return GL_FALSE;
 			ptrs[0] = (uint8_t *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride;
 			target_vbo->last_frame = vgl_framecount;
 		} else {
@@ -530,6 +537,8 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
 #endif
 			{
 				ptrs[0] = gpu_alloc_mapped_temp(size);
+				if (!ptrs[0])
+					return GL_FALSE;
 				vgl_draw_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride, size);
 			}
 		}
@@ -540,6 +549,8 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
 				uint32_t stride = cur_vao->vertex_stream_config[attr_idx].stride;
 				vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
 				if (attr_vbo) {
+					if (!attr_vbo->ptr)
+						return GL_FALSE;
 					ptrs[i] = (uint8_t *)attr_vbo->ptr + cur_vao->vertex_attrib_offsets[attr_idx] + first * stride;
 					attr_vbo->last_frame = vgl_framecount;
 				} else {
@@ -551,12 +562,15 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
 #endif
 					{
 						ptrs[i] = gpu_alloc_mapped_temp(size);
+						if (!ptrs[i])
+							return GL_FALSE;
 						vgl_draw_copy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * stride, size);
 					}
 				}
 			}
 		}
 	}
+	return GL_TRUE;
 }
 #endif
 
@@ -805,6 +819,8 @@ static GLboolean gather_interleaved_client_attribs(program *p, SceGxmVertexAttri
 			return GL_FALSE;
 	}
 	ptrs[0] = gpu_alloc_mapped_temp(count * stride);
+	if (!ptrs[0])
+		return GL_FALSE;
 	vgl_draw_copy(ptrs[0], (void *)base + first * stride, count * stride);
 	ptrs[0] = (uint8_t *)ptrs[0] - rebase * stride;
 	for (int i = 0; i < p->attr_num; i++) {
@@ -823,7 +839,7 @@ static GLboolean gather_interleaved_client_attribs(program *p, SceGxmVertexAttri
  * Attributes read from one client array (same stride, inside one record of a
  * common base) share one copy here and read it at their own offsets; every
  * other attribute is handled as before. */
-static void handle_unpacked_attribs_grouped(program *p, SceGxmVertexAttribute *attributes, SceGxmVertexStream *streams, void **ptrs, uint32_t first, uint32_t count, uint32_t rebase) {
+static GLboolean handle_unpacked_attribs_grouped(program *p, SceGxmVertexAttribute *attributes, SceGxmVertexStream *streams, void **ptrs, uint32_t first, uint32_t count, uint32_t rebase) {
 	uint32_t grouped = 0;
 	for (int i = 0; i < p->attr_num; i++) {
 		uint8_t attr_idx = p->attr_map[i];
@@ -858,6 +874,8 @@ static void handle_unpacked_attribs_grouped(program *p, SceGxmVertexAttribute *a
 			continue;
 		}
 		uint8_t *copy = gpu_alloc_mapped_temp(count * stride);
+		if (!copy)
+			return GL_FALSE;
 		vgl_draw_copy(copy, (void *)base + first * stride, count * stride);
 		copy -= rebase * stride;
 		for (int j = i; j < p->attr_num; j++) {
@@ -869,6 +887,7 @@ static void handle_unpacked_attribs_grouped(program *p, SceGxmVertexAttribute *a
 		grouped |= members;
 #endif
 	}
+	return GL_TRUE;
 }
 
 static inline __attribute__((always_inline)) GLenum gxm_attr_type_to_gl(uint8_t size, uint8_t num) {
@@ -1311,7 +1330,8 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 #endif
 		void *ptrs[VERTEX_ATTRIBS_NUM];
 		SceGxmVertexStream *streams = layout_entry->stream;
-		vertex_layout_setup_ptrs(p, layout_entry->is_packed, lowest, highest - lowest, highest, ptrs);
+		if (!vertex_layout_setup_ptrs(p, layout_entry->is_packed, lowest, highest - lowest, highest, ptrs))
+			return;
 		p->vprog = layout_entry->vprog;
 		sceGxmSetVertexProgram(gxm_context, p->vprog);
 		upload_uniforms();
@@ -1385,6 +1405,8 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 	// Gathering real attribute data pointers
 	if (is_packed[0]) {
 		ptrs[0] = gpu_alloc_mapped_temp(highest * streams[0].stride);
+		if (!ptrs[0])
+			return;
 		vgl_draw_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride, highest * streams[0].stride);
 	}
 	for (int i = 0; i < p->attr_num; i++) {
@@ -1393,13 +1415,15 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 		if (is_packed[i]) {
 			handle_packed_attrib();
 		} else {
-			handle_unpacked_attrib(lowest, highest);
+			handle_unpacked_attrib_ret(lowest, highest, return);
 		}
 	}
 #else
 	// Gathering real attribute data pointers
 	if (is_packed) {
 		if (target_vbo) {
+			if (!target_vbo->ptr)
+				return;
 			ptrs[0] = (uint8_t *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride;
 			target_vbo->last_frame = vgl_framecount;
 			for (int i = 0; i < p->attr_num; i++) {
@@ -1409,6 +1433,8 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 			}
 		} else {
 			ptrs[0] = gpu_alloc_mapped_temp((highest - lowest) * streams[0].stride);
+			if (!ptrs[0])
+				return;
 			vgl_draw_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride, (highest - lowest) * streams[0].stride);		
 			for (int i = 0; i < p->attr_num; i++) {
 				uint8_t attr_idx = p->attr_map[i];
@@ -1420,7 +1446,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 		for (int i = 0; i < p->attr_num; i++) {
 			uint8_t attr_idx = p->attr_map[i];
 			attributes[i].regIndex = p->attr[attr_idx].regIndex;
-			handle_unpacked_attrib(lowest, highest);
+			handle_unpacked_attrib_ret(lowest, highest, return);
 		}
 	}
 #endif
@@ -1583,7 +1609,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 		vgl_vcache_stats.layout_hits++;
 #endif
 		void *ptrs[VERTEX_ATTRIBS_NUM];
-		vertex_layout_setup_ptrs(p, layout_entry->is_packed, first, count, count, ptrs);
+		if (!vertex_layout_setup_ptrs(p, layout_entry->is_packed, first, count, count, ptrs))
+			return GL_FALSE;
 		p->vprog = layout_entry->vprog;
 		sceGxmSetVertexProgram(gxm_context, p->vprog);
 		upload_uniforms();
@@ -1662,6 +1689,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 #endif
 		{
 			ptrs[0] = gpu_alloc_mapped_temp(count * streams[0].stride);
+			if (!ptrs[0])
+				return GL_FALSE;
 			vgl_draw_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
 		}
 	}
@@ -1678,6 +1707,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 	// Gathering real attribute data pointers
 	if (is_packed) {
 		if (target_vbo) {
+			if (!target_vbo->ptr)
+				return GL_FALSE;
 			ptrs[0] = (uint8_t *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride;
 			target_vbo->last_frame = vgl_framecount;
 			for (int i = 0; i < p->attr_num; i++) {
@@ -1693,6 +1724,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 #endif
 			{
 				ptrs[0] = gpu_alloc_mapped_temp(count * streams[0].stride);
+				if (!ptrs[0])
+					return GL_FALSE;
 				vgl_draw_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
 			}
 			for (int i = 0; i < p->attr_num; i++) {
@@ -1707,7 +1740,8 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 #endif
 	} else {
 #ifdef HAVE_CLIENT_ARRAY_GROUPS
-		handle_unpacked_attribs_grouped(p, attributes, streams, ptrs, first, count, 0);
+		if (!handle_unpacked_attribs_grouped(p, attributes, streams, ptrs, first, count, 0))
+			return GL_FALSE;
 #else
 		for (int i = 0; i < p->attr_num; i++) {
 			uint8_t attr_idx = p->attr_map[i];
@@ -1910,7 +1944,8 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			vgl_vcache_stats.layout_hits++;
 #endif
 			void *ptrs[VERTEX_ATTRIBS_NUM];
-			vertex_layout_setup_ptrs(p, layout_entry->is_packed, 0, top_idx, top_idx, ptrs);
+			if (!vertex_layout_setup_ptrs(p, layout_entry->is_packed, 0, top_idx, top_idx, ptrs))
+				return GL_FALSE;
 			p->vprog = layout_entry->vprog;
 			sceGxmSetVertexProgram(gxm_context, p->vprog);
 			upload_uniforms();
@@ -2045,6 +2080,8 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 #endif
 		{
 			ptrs[0] = gpu_alloc_mapped_temp(top_idx * streams[0].stride);
+			if (!ptrs[0])
+				return GL_FALSE;
 			vgl_draw_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]], top_idx * streams[0].stride);
 		}
 	}
@@ -2061,6 +2098,8 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 	// Gathering real attribute data pointers
 	if (is_packed) {
 		if (target_vbo) {
+			if (!target_vbo->ptr)
+				return GL_FALSE;
 			ptrs[0] = (uint8_t *)target_vbo->ptr + cur_vao->vertex_attrib_offsets[p->attr_map[0]];
 			target_vbo->last_frame = vgl_framecount;
 			for (int i = 0; i < p->attr_num; i++) {
@@ -2077,6 +2116,8 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			{
 				const uint32_t stride = streams[0].stride;
 				ptrs[0] = gpu_alloc_mapped_temp((top_idx - bottom_idx) * stride);
+				if (!ptrs[0])
+					return GL_FALSE;
 				vgl_draw_copy(ptrs[0], (uint8_t *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + bottom_idx * stride, (top_idx - bottom_idx) * stride);
 				ptrs[0] = (uint8_t *)ptrs[0] - bottom_idx * stride;
 			}
@@ -2092,7 +2133,8 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 #endif
 	} else {
 #ifdef HAVE_CLIENT_ARRAY_GROUPS
-		handle_unpacked_attribs_grouped(p, attributes, streams, ptrs, bottom_idx, top_idx - bottom_idx, bottom_idx);
+		if (!handle_unpacked_attribs_grouped(p, attributes, streams, ptrs, bottom_idx, top_idx - bottom_idx, bottom_idx))
+			return GL_FALSE;
 #else
 		for (int i = 0; i < p->attr_num; i++) {
 			uint8_t attr_idx = p->attr_map[i];

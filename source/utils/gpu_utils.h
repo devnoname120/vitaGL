@@ -62,7 +62,8 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_temp(size_t 
 	}
 #endif
 
-	mark_as_dirty(res);
+	if (res)
+		mark_as_dirty(res);
 	return res;
 #else
 	return vgl_reserve_data_pool(size);

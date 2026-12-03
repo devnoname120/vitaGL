@@ -163,16 +163,18 @@ uint32_t circular_data_pool_size = CIRCULAR_POOL_SIZE_DEF;
 uint8_t *vgl_reserve_data_pool(uint32_t size) {
 #ifndef CIRCULAR_POOL_SPEEDHACK
 	uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
-	circular_data_pool_ptr[vgl_circular_idx] += size;
-	if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx]) {
-		res = (uint8_t *)gpu_alloc_mapped_for_cpu(size);
-#ifdef LOG_ERRORS
-		if (!res) {
-			vgl_log("%s:%d gpu_alloc_mapped_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
-		}
-#endif
-		mark_as_dirty(res);
+	if ((size_t)(circular_data_pool_limit[vgl_circular_idx] - res) >= size) {
+		circular_data_pool_ptr[vgl_circular_idx] = res + size;
+		return res;
 	}
+	res = (uint8_t *)gpu_alloc_mapped_for_cpu(size);
+#ifdef LOG_ERRORS
+	if (!res) {
+		vgl_log("%s:%d gpu_alloc_mapped_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+	}
+#endif
+	if (res)
+		mark_as_dirty(res);
 #else
 #ifdef LOG_ERRORS
 	size_t pool_size = (size_t)circular_data_pool_limit - (size_t)circular_data_pool;
