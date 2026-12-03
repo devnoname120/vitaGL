@@ -712,6 +712,21 @@ void release_shader(shader *s) {
 	if (s->source) {
 		vgl_free(s->source);
 	}
+#ifdef HAVE_POW1_VARIANT
+	if (s->variant_state > 0 && s->variant_id) {
+		sceGxmShaderPatcherForceUnregisterProgram(gxm_shader_patcher, s->variant_id);
+		s->variant_id = NULL;
+	}
+	if (s->variant_prog) {
+		vgl_free((void *)s->variant_prog);
+		s->variant_prog = NULL;
+	}
+	if (s->variant_source) {
+		vgl_free(s->variant_source);
+		s->variant_source = NULL;
+	}
+	s->variant_state = -1;
+#endif
 #ifdef HAVE_BIOSHOCK_RENDERER
 	// A program's private substituted shader is not in the table
 	if (shaders[s->slot] == s)
@@ -3469,7 +3484,11 @@ GLuint glCreateProgram(void) {
 		// Program slot found, reserving and initializing it
 		if (!(progs[i - 1].status)) {
 			res = i--;
+			sceClibMemset(&progs[i], 0, sizeof(program));
 			progs[i].status = PROG_UNLINKED;
+#ifdef HAVE_POW1_VARIANT
+			progs[i].env_word = -2;
+#endif
 #ifdef HAVE_BIOSHOCK_RENDERER
 			progs[i].validation = PROG_NOT_VALIDATED;
 			progs[i].public_vshader = NULL;
@@ -3603,12 +3622,36 @@ void glProgramBinary(GLuint prog, GLenum binaryFormat, const void *binary, GLsiz
 void glDeleteProgram(GLuint prog) {
 	THREAD_SAFE()
 
+	if (!progs || !prog || prog > MAX_CUSTOM_PROGRAMS)
+		return;
+
+	if (cur_program == prog)
+		cur_program = 0;
+
 	// Grabbing passed program
 	program *p = &progs[prog - 1];
 
 	// Releasing both vertex and fragment programs from sceGxmShaderPatcher
 	if (p->status) {
 		sceGxmFinish(gxm_context);
+		if (p->fprog) {
+			sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->fprog);
+			p->fprog = NULL;
+		}
+#ifdef HAVE_POW1_VARIANT
+		if (p->vfprog) {
+			sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->vfprog);
+			p->vfprog = NULL;
+		}
+		p->v_built = GL_FALSE;
+#endif
+		p->vprog = NULL;
+#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+		for (uint32_t k = 0; k < VERTEX_LAYOUT_CACHE_ENTRIES; k++) {
+			if (vertex_layout_cache[k].prog == p)
+				vertex_layout_cache[k].prog = NULL;
+		}
+#endif
 		if (p->vert_uniforms) {
 			vgl_free(p->vert_uniforms);
 			if (p->unif_vbuffer) {
@@ -3662,6 +3705,8 @@ void glDeleteProgram(GLuint prog) {
 				release_shader(p->fshader);
 			}
 		}
+		p->vshader = NULL;
+		p->fshader = NULL;
 	}
 	p->status = PROG_INVALID;
 #ifdef HAVE_BIOSHOCK_RENDERER
