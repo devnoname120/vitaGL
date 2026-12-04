@@ -112,15 +112,18 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
+#define VGL_CPU_VRAM_CUSHION (2u * 1024u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_pools(size_t alignment, size_t size) {
-	void *res;
-	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+	void *res = NULL;
+	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_CPU_VRAM_CUSHION) {
+		vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+	}
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
 	return res;
 }
 
-#define VGL_TEX_VRAM_CUSHION (3u * 1024u * 1024u)
+#define VGL_TEX_VRAM_CUSHION (4u * 1024u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_tex_pools(size_t alignment, size_t size) {
 	void *res = NULL;
 	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_TEX_VRAM_CUSHION) {
@@ -133,18 +136,33 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 }
 
 #define VGL_EXTRA_MEM_HEAP_RESERVE (2u * 1024u * 1024u)
+#define VGL_EXTRA_MEM_SNAP_STEP (256u * 1024u)
+static uint32_t extra_mem_snap_frame = UINT32_MAX;
+static size_t extra_mem_snap_used = 0;
+static size_t extra_mem_added_since_snap = 0;
 static inline void *vgl_extra_mem_alloc(size_t alignment, size_t size) {
 	if (!use_extra_mem)
 		return NULL;
 	size_t total = vgl_mem_get_total_space(VGL_MEM_EXTERNAL);
 	if (total > VGL_EXTRA_MEM_HEAP_RESERVE) {
-		struct mallinfo mi = mallinfo();
-		size_t used = (size_t)(uint32_t)mi.uordblks;
-		if (used + size + VGL_EXTRA_MEM_HEAP_RESERVE > total)
-			return NULL;
+		if (vgl_framecount != extra_mem_snap_frame || extra_mem_added_since_snap >= VGL_EXTRA_MEM_SNAP_STEP) {
+			extra_mem_snap_used = (size_t)(uint32_t)mallinfo().uordblks;
+			extra_mem_snap_frame = vgl_framecount;
+			extra_mem_added_since_snap = 0;
+		}
+		if (extra_mem_snap_used + extra_mem_added_since_snap + size + VGL_EXTRA_MEM_HEAP_RESERVE > total) {
+			if (extra_mem_added_since_snap) {
+				extra_mem_snap_used = (size_t)(uint32_t)mallinfo().uordblks;
+				extra_mem_snap_frame = vgl_framecount;
+				extra_mem_added_since_snap = 0;
+			}
+			if (extra_mem_snap_used + size + VGL_EXTRA_MEM_HEAP_RESERVE > total)
+				return NULL;
+		}
 	}
 	void *res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
 	if (res) {
+		extra_mem_added_since_snap += size + 32u;
 		vgl_extra_mem_allocs++;
 		vgl_extra_mem_bytes += size;
 	}
@@ -1081,6 +1099,13 @@ static inline uint32_t tex_win_min_cost(vglMemType type, size_t size) {
 	size_t target = size + VGL_TEX_VRAM_CUSHION;
 	return free_sp < target ? (uint32_t)(target - free_sp) : 0;
 }
+static inline uint32_t gpu_win_min_cost(vglMemType type, size_t size) {
+	if (type != VGL_MEM_VRAM)
+		return 0;
+	size_t free_sp = vgl_mem_get_free_space(VGL_MEM_VRAM);
+	size_t target = size + VGL_CPU_VRAM_CUSHION;
+	return free_sp < target ? (uint32_t)(target - free_sp) : 0;
+}
 
 // Another thread of the application (one that makes no GL calls) asks for memory by setting
 // vgl_tex_cache_request to a byte count; the GL thread evicts on its next allocation or swap
@@ -1476,8 +1501,9 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	{
 		static const vglMemType gpu_win_types[3] = {VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT};
 		for (int w = 0; w < 3; w++) {
-			uint32_t cost = vgl_tex_cache_make_room(gpu_win_types[w], size, GL_TRUE);
-			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(gpu_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
+			uint32_t min_cost = gpu_win_min_cost(gpu_win_types[w], size);
+			uint32_t cost = vgl_tex_cache_make_room_min_cost(gpu_win_types[w], size, min_cost, GL_TRUE);
+			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(gpu_win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX)) {
 				res = vgl_memalign(alignment, size, gpu_win_types[w]);
 				if (res)
 					return res;
