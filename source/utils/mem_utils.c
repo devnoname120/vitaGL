@@ -239,7 +239,7 @@ static int grow_count = 0;
 static SceKernelLwMutexWork grow_mutex;
 #endif
 uint32_t vgl_grow_user_floor = 6 * 1024 * 1024; // User memory left to the system and the application
-uint32_t vgl_grow_cdram_floor = 4 * 1024 * 1024; // CDRAM left to the system (Venezia 720p / large guest mappings)
+uint32_t vgl_grow_cdram_floor = 10 * 1024 * 1024; // CDRAM left to the system (Venezia 720p / large guest mappings)
 #endif
 
 #ifndef VGL_GROW_MAX_EXTENTS_OR_0
@@ -966,28 +966,10 @@ GLboolean vgl_mem_grow(size_t size) {
 					}
 				}
 			}
-			if (blk < 0 && info.size_cdram > 0) {
-				if (block_size > VGL_GROW_STEP) {
-					if ((uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor) {
-						blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
-						if (blk >= 0)
-							alloc_size = block_size;
-					}
-				} else {
-					static const uint32_t cdram_steps[] = {2 * 1024 * 1024, 1024 * 1024};
-					for (unsigned s = 0; s < sizeof(cdram_steps) / sizeof(cdram_steps[0]); s++) {
-						uint32_t step = cdram_steps[s];
-						if (step < min_block)
-							break;
-						if ((uint32_t)info.size_cdram < step + vgl_grow_cdram_floor)
-							continue;
-						blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, step, NULL);
-						if (blk >= 0) {
-							alloc_size = step;
-							break;
-						}
-					}
-				}
+			if (blk < 0 && info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor) {
+				blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
+				if (blk >= 0)
+					alloc_size = block_size;
 			}
 		}
 		void *base = NULL;
