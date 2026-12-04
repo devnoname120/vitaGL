@@ -152,13 +152,6 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	void *res = gpu_alloc_mapped_aligned_for_cpu_pools(alignment, size);
 	if (!res)
 		res = vgl_extra_mem_alloc(alignment, size);
-#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	if (!res) {
-		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
-		if (!res && vgl_mem_grow(size + alignment))
-			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
-	}
-#endif
 	return res;
 }
 
@@ -166,13 +159,6 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
 	if (!res)
 		res = vgl_extra_mem_alloc(alignment, size);
-#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	if (!res) {
-		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
-		if (!res && vgl_mem_grow(size + alignment))
-			res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
-	}
-#endif
 	return res;
 }
 
@@ -499,8 +485,13 @@ static int tex_async_worker_main(SceSize args, void *argp) {
 				continue;
 			if (async_pack_fd < 0 && tex_cache_pack_path[0])
 				async_pack_fd = sceIoOpen(tex_cache_pack_path, SCE_O_RDONLY, 0);
-			if (async_pack_fd < 0)
+			if (async_pack_fd < 0) {
+				if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) == req.gen) {
+					tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+					__atomic_store_n(&tex->async_state, 1u, __ATOMIC_RELEASE);
+				}
 				continue;
+			}
 
 			uint32_t orig_size = (uint32_t)(req.where & 0xFFFFFFu);
 			/* Wait if ready queue is full */
@@ -514,10 +505,19 @@ static int tex_async_worker_main(SceSize args, void *argp) {
 				continue;
 
 			uint8_t *buf = (uint8_t *)malloc(orig_size);
-			if (!buf)
+			if (!buf) {
+				if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) == req.gen) {
+					tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+					__atomic_store_n(&tex->async_state, 1u, __ATOMIC_RELEASE);
+				}
 				continue;
+			}
 			if (!tex_cache_read_fd(async_pack_fd, req.where, buf, orig_size, GL_FALSE, &tex->async_gen, req.gen)) {
 				free(buf);
+				if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) == req.gen) {
+					tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+					__atomic_store_n(&tex->async_state, 1u, __ATOMIC_RELEASE);
+				}
 				continue;
 			}
 			uint32_t rhead = __atomic_load_n(&async_ready_head, __ATOMIC_RELAXED);
@@ -1592,9 +1592,29 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 		if (res)
 			return res;
 	}
-#endif
-#endif
+	if (!vgl_is_scene_open()) {
+		vgl_tex_cache_idle_begin();
+		(void)vgl_tex_cache_evict(size + alignment + (512 * 1024));
+		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+		if (!res) {
+			static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
+			for (int w = 0; w < 3 && !res; w++) {
+				uint32_t cost = vgl_tex_cache_make_room(tex_win_types[w], size, GL_TRUE);
+				if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(tex_win_types[w], size, GL_FALSE) != UINT32_MAX))
+					res = vgl_memalign(alignment, size, tex_win_types[w]);
+			}
+		}
+		vgl_tex_cache_idle_end();
+		if (res)
+			return res;
+	}
+	return NULL;
+#else
 	return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
+#endif
+#else
+	return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
+#endif
 }
 
 void *gpu_vertex_usse_alloc_mapped(size_t size, unsigned int *usse_offset) {

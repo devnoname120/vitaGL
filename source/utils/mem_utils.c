@@ -239,7 +239,7 @@ static int grow_count = 0;
 static SceKernelLwMutexWork grow_mutex;
 #endif
 uint32_t vgl_grow_user_floor = 9 * 1024 * 1024; // User memory left to the system and the application (preserves 8.25 MiB TLazyArray window)
-uint32_t vgl_grow_cdram_floor = 8704 * 1024; // Preserve 8.50 MiB OS CDRAM for TLazyArray while allowing 1.50 MiB VBO fallback
+uint32_t vgl_grow_cdram_floor = 0; // VGL_MEM_BUDGET holds only evictable 2D textures, so all OS CDRAM can be shrunk back on LoadMap
 #endif
 
 #ifndef VGL_GROW_MAX_EXTENTS_OR_0
@@ -938,8 +938,8 @@ GLboolean vgl_mem_grow(size_t size) {
 	}
 	if (slot >= 0 && size < 0x10000000) {
 		uint32_t min_block = VGL_ALIGN(size + 16 * 1024, 256 * 1024);
-		uint32_t block_size = (size >= 512 * 1024) ? VGL_ALIGN(size + 64 * 1024, 1024 * 1024) : VGL_ALIGN(size + 64 * 1024, 256 * 1024);
-		if (size >= 512 * 1024 && block_size < VGL_GROW_STEP)
+		uint32_t block_size = VGL_ALIGN(size + 64 * 1024, 256 * 1024);
+		if (block_size < VGL_GROW_STEP)
 			block_size = VGL_GROW_STEP;
 		uint32_t alloc_size = block_size;
 		SceKernelFreeMemorySizeInfo info;
@@ -968,10 +968,29 @@ GLboolean vgl_mem_grow(size_t size) {
 					}
 				}
 			}
-			if (blk < 0 && info.size_cdram > 0 && (uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor) {
-				blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
-				if (blk >= 0)
-					alloc_size = block_size;
+			if (blk < 0 && info.size_cdram > 0) {
+				if (block_size > VGL_GROW_STEP) {
+					if ((uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor) {
+						blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
+						if (blk >= 0)
+							alloc_size = block_size;
+					}
+				} else {
+					for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+						uint32_t step = steps[s];
+						if (step > block_size)
+							continue;
+						if (step < min_block)
+							break;
+						if ((uint32_t)info.size_cdram < step + vgl_grow_cdram_floor)
+							continue;
+						blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, step, NULL);
+						if (blk >= 0) {
+							alloc_size = step;
+							break;
+						}
+					}
+				}
 			}
 		}
 		void *base = NULL;

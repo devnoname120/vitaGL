@@ -678,7 +678,20 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
 #else
 		void *ptr = gpu_buf->alloc_func(gpu_buf->size);
 #endif
-		if (!ptr) { SET_GL_ERROR_WITH_RET(GL_OUT_OF_MEMORY, NULL) }
+		if (!ptr) {
+			if (!vgl_is_scene_open() && gxm_context) {
+				extern void vgl_gc_drain_after_finish(void);
+				sceGxmFinish(gxm_context);
+				vgl_transfer_wait();
+				vgl_gc_drain_after_finish();
+			} else {
+				vgl_transfer_wait();
+			}
+			gpu_buf->last_frame = OBJ_NOT_USED;
+			gpu_buf->access = access;
+			gpu_buf->mapped = GL_TRUE;
+			return gpu_buf->ptr;
+		}
 		vgl_memcpy(ptr, gpu_buf->ptr, gpu_buf->size);
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
 		if (!gpu_buf->scratch)
