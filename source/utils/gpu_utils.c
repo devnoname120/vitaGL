@@ -129,7 +129,7 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
-#define VGL_EXTRA_MEM_HEAP_RESERVE (8u * 1024u * 1024u)
+#define VGL_EXTRA_MEM_HEAP_RESERVE (4u * 1024u * 1024u)
 static inline void *vgl_extra_mem_alloc(size_t alignment, size_t size) {
 	if (!use_extra_mem)
 		return NULL;
