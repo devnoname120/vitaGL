@@ -947,28 +947,7 @@ GLboolean vgl_mem_grow(size_t size) {
 		SceUID blk = -1;
 		if (sceKernelGetFreeMemorySize(&info) >= 0) {
 			static const uint32_t steps[] = {2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024};
-			if (info.size_user > 0) {
-				if (block_size > VGL_GROW_STEP) {
-					if ((uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
-						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
-				} else {
-					for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
-						uint32_t step = steps[s];
-						if (step > block_size)
-							continue;
-						if (step < min_block)
-							break;
-						if ((uint32_t)info.size_user < step + vgl_grow_user_floor)
-							continue;
-						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, step, NULL);
-						if (blk >= 0) {
-							alloc_size = step;
-							break;
-						}
-					}
-				}
-			}
-			if (blk < 0 && info.size_cdram > 0) {
+			if (info.size_cdram > 0) {
 				if (block_size > VGL_GROW_STEP) {
 					if ((uint32_t)info.size_cdram >= block_size + vgl_grow_cdram_floor) {
 						blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block_size, NULL);
@@ -985,6 +964,27 @@ GLboolean vgl_mem_grow(size_t size) {
 						if ((uint32_t)info.size_cdram < step + vgl_grow_cdram_floor)
 							continue;
 						blk = sceKernelAllocMemBlock("grow_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, step, NULL);
+						if (blk >= 0) {
+							alloc_size = step;
+							break;
+						}
+					}
+				}
+			}
+			if (blk < 0 && info.size_user > 0) {
+				if (block_size > VGL_GROW_STEP) {
+					if ((uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
+						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
+				} else {
+					for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+						uint32_t step = steps[s];
+						if (step > block_size)
+							continue;
+						if (step < min_block)
+							break;
+						if ((uint32_t)info.size_user < step + vgl_grow_user_floor)
+							continue;
+						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, step, NULL);
 						if (blk >= 0) {
 							alloc_size = step;
 							break;

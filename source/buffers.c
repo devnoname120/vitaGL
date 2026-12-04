@@ -526,6 +526,19 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
 #endif
 		gpu_buf->ptr = gpu_buf->alloc_func(size);	
 
+#if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+	if (!gpu_buf->ptr && !gpu_buf->scratch &&
+	    (usage == GL_DYNAMIC_DRAW || usage == GL_STREAM_DRAW)) {
+		size_t cap = (size_t)(circular_data_pool_limit[vgl_circular_idx] - circular_data_pool[vgl_circular_idx]);
+		uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
+		if ((size_t)size <= cap / 4u && (size_t)(circular_data_pool_limit[vgl_circular_idx] - res) >= (size_t)size) {
+			circular_data_pool_ptr[vgl_circular_idx] = res + size;
+			gpu_buf->ptr = res;
+			gpu_buf->scratch = GL_TRUE;
+		}
+	}
+#endif
+
 	if (!gpu_buf->ptr) {
 		gpu_buf->size = 0;
 		gpu_buf->last_frame = OBJ_NOT_USED;
