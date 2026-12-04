@@ -358,6 +358,36 @@ void glBindBuffer(GLenum target, GLuint buffer) {
 	}
 }
 
+static inline GLboolean is_circular_pool_ptr(const void *ptr) {
+#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+	uintptr_t p = (uintptr_t)ptr;
+	for (int i = 0; i < DISPLAY_MAX_BUFFER_COUNT; i++) {
+		if (circular_data_pool[i] &&
+		    p >= (uintptr_t)circular_data_pool[i] &&
+		    p < (uintptr_t)circular_data_pool_limit[i])
+			return GL_TRUE;
+	}
+#endif
+	return GL_FALSE;
+}
+
+static inline void *try_circular_pool_vbo(size_t size) {
+#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+	size_t aligned = (size + 15u) & ~(size_t)15u;
+	uint8_t *base = circular_data_pool[vgl_circular_idx];
+	uint8_t *limit = circular_data_pool_limit[vgl_circular_idx];
+	if (base && limit > base) {
+		size_t cap = (size_t)(limit - base);
+		uint8_t *res = (uint8_t *)(((uintptr_t)circular_data_pool_ptr[vgl_circular_idx] + 15u) & ~(uintptr_t)15u);
+		if (aligned <= cap / 2u && res <= limit && (size_t)(limit - res) >= aligned) {
+			circular_data_pool_ptr[vgl_circular_idx] = res + aligned;
+			return res;
+		}
+	}
+#endif
+	return NULL;
+}
+
 void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
 	THREAD_SAFE()
 
@@ -371,9 +401,9 @@ void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
 			vbo *gpu_buf = (vbo *)gl_buffers[j];
 			index_opt_invalidate(gpu_buf);
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-			if (gpu_buf->ptr && !gpu_buf->scratch) {
+			if (gpu_buf->ptr && !gpu_buf->scratch && !is_circular_pool_ptr(gpu_buf->ptr)) {
 #else
-			if (gpu_buf->ptr) {
+			if (gpu_buf->ptr && !is_circular_pool_ptr(gpu_buf->ptr)) {
 #endif
 				if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
 					mark_as_dirty(gpu_buf->ptr);
@@ -429,6 +459,8 @@ MLFreshStore vglFreshUploadRead(void) {
 }
 
 int vglFreshUploadSourceCompatible(const void *data, uint32_t size, uint32_t storage) {
+	if (is_circular_pool_ptr((const void *)storage))
+		return 0;
 	if (vgl_mem_get_type_by_addr((void *)storage) != VGL_MEM_VRAM)
 		return 0;
 	return vgl_mem_get_type_by_addr((void *)data) == (vglMemType)-1 && vgl_mem_get_type_by_addr((uint8_t *)data + size - 1) == (vglMemType)-1;
@@ -492,9 +524,9 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
 	} else
 #endif
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-	if (gpu_buf->ptr && !was_scratch) {
+	if (gpu_buf->ptr && !was_scratch && !is_circular_pool_ptr(gpu_buf->ptr)) {
 #else
-	if (gpu_buf->ptr) {
+	if (gpu_buf->ptr && !is_circular_pool_ptr(gpu_buf->ptr)) {
 #endif
 		if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
 			mark_as_dirty(gpu_buf->ptr);
@@ -526,18 +558,9 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
 #endif
 		gpu_buf->ptr = gpu_buf->alloc_func(size);	
 
-#if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
-	if (!gpu_buf->ptr && !gpu_buf->scratch &&
-	    (usage == GL_DYNAMIC_DRAW || usage == GL_STREAM_DRAW)) {
-		size_t cap = (size_t)(circular_data_pool_limit[vgl_circular_idx] - circular_data_pool[vgl_circular_idx]);
-		uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
-		if ((size_t)size <= cap / 4u && (size_t)(circular_data_pool_limit[vgl_circular_idx] - res) >= (size_t)size) {
-			circular_data_pool_ptr[vgl_circular_idx] = res + size;
-			gpu_buf->ptr = res;
-			gpu_buf->scratch = GL_TRUE;
-		}
+	if (!gpu_buf->ptr && (usage == GL_DYNAMIC_DRAW || usage == GL_STREAM_DRAW)) {
+		gpu_buf->ptr = try_circular_pool_vbo((size_t)size);
 	}
-#endif
 
 	if (!gpu_buf->ptr) {
 		gpu_buf->size = 0;
@@ -609,6 +632,8 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
 		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
 #endif
 
+		if (!ptr && (gpu_buf->usage == GL_DYNAMIC_DRAW || gpu_buf->usage == GL_STREAM_DRAW))
+			ptr = (uint8_t *)try_circular_pool_vbo((size_t)gpu_buf->size);
 		if (!ptr) {
 #ifdef LOG_ERRORS
 			vgl_log("%s:%d glBufferSubData failed to alloc a buffer of %ld bytes. Buffer content won't be updated.\n", __FILE__, __LINE__, gpu_buf->size);
@@ -625,7 +650,9 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
 
 		// Marking previous content for deletion
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-		if (!gpu_buf->scratch)
+		if (!gpu_buf->scratch && !is_circular_pool_ptr(gpu_buf->ptr))
+#else
+		if (!is_circular_pool_ptr(gpu_buf->ptr))
 #endif
 			mark_as_dirty(gpu_buf->ptr);
 
@@ -691,6 +718,8 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
 #else
 		void *ptr = gpu_buf->alloc_func(gpu_buf->size);
 #endif
+		if (!ptr && (gpu_buf->usage == GL_DYNAMIC_DRAW || gpu_buf->usage == GL_STREAM_DRAW))
+			ptr = try_circular_pool_vbo((size_t)gpu_buf->size);
 		if (!ptr) {
 			if (!vgl_is_scene_open() && gxm_context) {
 				extern void vgl_gc_drain_after_finish(void);
@@ -707,7 +736,9 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
 		}
 		vgl_memcpy(ptr, gpu_buf->ptr, gpu_buf->size);
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-		if (!gpu_buf->scratch)
+		if (!gpu_buf->scratch && !is_circular_pool_ptr(gpu_buf->ptr))
+#else
+		if (!is_circular_pool_ptr(gpu_buf->ptr))
 #endif
 			mark_as_dirty(gpu_buf->ptr);
 		gpu_buf->ptr = ptr;

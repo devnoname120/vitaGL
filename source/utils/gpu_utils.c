@@ -112,18 +112,15 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
-#define VGL_CPU_VRAM_CUSHION (1536u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_pools(size_t alignment, size_t size) {
-	void *res = NULL;
-	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_CPU_VRAM_CUSHION) {
-		vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
-	}
+	void *res;
+	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
 	return res;
 }
 
-#define VGL_TEX_VRAM_CUSHION (2u * 1024u * 1024u)
+#define VGL_TEX_VRAM_CUSHION (3u * 1024u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_tex_pools(size_t alignment, size_t size) {
 	void *res = NULL;
 	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_TEX_VRAM_CUSHION) {
@@ -1103,13 +1100,6 @@ static inline uint32_t tex_win_min_cost(vglMemType type, size_t size) {
 	size_t target = size + VGL_TEX_VRAM_CUSHION;
 	return free_sp < target ? (uint32_t)(target - free_sp) : 0;
 }
-static inline uint32_t gpu_win_min_cost(vglMemType type, size_t size) {
-	if (type != VGL_MEM_VRAM)
-		return 0;
-	size_t free_sp = vgl_mem_get_free_space(VGL_MEM_VRAM);
-	size_t target = size + VGL_CPU_VRAM_CUSHION;
-	return free_sp < target ? (uint32_t)(target - free_sp) : 0;
-}
 
 // Another thread of the application (one that makes no GL calls) asks for memory by setting
 // vgl_tex_cache_request to a byte count; the GL thread evicts on its next allocation or swap
@@ -1505,9 +1495,8 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	{
 		static const vglMemType gpu_win_types[3] = {VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT};
 		for (int w = 0; w < 3; w++) {
-			uint32_t min_cost = gpu_win_min_cost(gpu_win_types[w], size);
-			uint32_t cost = vgl_tex_cache_make_room_min_cost(gpu_win_types[w], size, min_cost, GL_TRUE);
-			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(gpu_win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX)) {
+			uint32_t cost = vgl_tex_cache_make_room(gpu_win_types[w], size, GL_TRUE);
+			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(gpu_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
 				res = vgl_memalign(alignment, size, gpu_win_types[w]);
 				if (res)
 					return res;
