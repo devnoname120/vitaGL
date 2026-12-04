@@ -1019,7 +1019,7 @@ GLboolean vgl_mem_grow(size_t size) {
 // Visits the blocks of a pool in address order (each extent of the grown pool on its own,
 // begin_run() between them) under the pool's lock: the callback must not allocate or free
 void vgl_mem_walk(vglMemType type, void (*block_cb)(void *ctx, uintptr_t base, uint32_t size, GLboolean used), void (*begin_run)(void *ctx), void *ctx) {
-	if (type >= VGL_MEM_ALL - 1)
+	if (type >= VGL_MEM_ALL - 1 || !mempool_size[type])
 		return;
 	tm_lock_mutex(&tm_mutexes[type])
 	uintptr_t lo[1 + VGL_GROW_MAX_EXTENTS_OR_0], hi[1 + VGL_GROW_MAX_EXTENTS_OR_0];
