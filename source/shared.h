@@ -496,14 +496,20 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported 
 
 extern size_t max_vcache_size;
 extern size_t max_fcache_size;
-static inline __attribute__((always_inline)) void patch_vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
+static inline __attribute__((always_inline)) GLboolean patch_vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
 	int r = vglCreateVertexProgram(id, attr, attr_num, stream, stream_num, prog);
+	if (r || !*prog) {
+		static uint8_t logged = 0;
+		if (logged < 8) {
+			logged++;
+			sceClibPrintf("[vgl-err] vglCreateVertexProgram failed (0x%08X) id=0x%08X attrs=%u streams=%u\n", (unsigned)r, (unsigned)id, attr_num, stream_num);
+		}
 #ifdef LOG_ERRORS
-	if (r) {
 		vgl_log("Vertex shader patching failed (%s) on shader 0x%X with %d attributes and %d streams.\n", get_gxm_error_literal(r), id, attr_num, stream_num);
-		return;
-	}
 #endif
+		return GL_FALSE;
+	}
+	return GL_TRUE;
 }
 typedef int (*vgl_create_frag_gles_fn)(
 	SceGxmShaderPatcher *patcher,
@@ -517,26 +523,38 @@ typedef int (*vgl_create_frag_gles_fn)(
 extern vgl_create_frag_gles_fn vgl_create_frag_gles;
 extern volatile SceUID vgl_bg_shader_worker_tid;
 
-static inline __attribute__((always_inline)) void patch_fragment_program(SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat fmt, SceGxmMultisampleMode msaa_mode, const SceGxmBlendInfo *blend_cfg, const SceGxmProgram *vertex_link, SceGxmFragmentProgram **prog) {
+static inline __attribute__((always_inline)) GLboolean patch_fragment_program(SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat fmt, SceGxmMultisampleMode msaa_mode, const SceGxmBlendInfo *blend_cfg, const SceGxmProgram *vertex_link, SceGxmFragmentProgram **prog) {
 	int r = sceGxmShaderPatcherCreateFragmentProgram(gxm_shader_patcher, id, fmt, msaa_mode, blend_cfg, vertex_link, prog);
+	if (r || !*prog) {
+		static uint8_t logged = 0;
+		if (logged < 8) {
+			logged++;
+			sceClibPrintf("[vgl-err] Fragment shader patching failed (0x%08X) id=0x%08X\n", (unsigned)r, (unsigned)id);
+		}
 #ifdef LOG_ERRORS
-	if (r) {
 		vgl_log("Fragment shader patching failed (%s) on shader 0x%X.\n", get_gxm_error_literal(r), id);
-		return;
-	}
 #endif
+		return GL_FALSE;
+	}
+	return GL_TRUE;
 }
 
-static inline __attribute__((always_inline)) void patch_fragment_program_gles(SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat fmt, SceGxmMultisampleMode msaa_mode, const SceGxmBlendInfo *blend_cfg, const SceGxmProgram *vertex_link, const uint8_t *texcoord_map, SceGxmFragmentProgram **prog) {
+static inline __attribute__((always_inline)) GLboolean patch_fragment_program_gles(SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat fmt, SceGxmMultisampleMode msaa_mode, const SceGxmBlendInfo *blend_cfg, const SceGxmProgram *vertex_link, const uint8_t *texcoord_map, SceGxmFragmentProgram **prog) {
 	int r = (texcoord_map && vgl_create_frag_gles)
 		? vgl_create_frag_gles(gxm_shader_patcher, id, fmt, msaa_mode, blend_cfg, vertex_link, texcoord_map, prog)
 		: sceGxmShaderPatcherCreateFragmentProgram(gxm_shader_patcher, id, fmt, msaa_mode, blend_cfg, vertex_link, prog);
+	if (r || !*prog) {
+		static uint8_t logged = 0;
+		if (logged < 8) {
+			logged++;
+			sceClibPrintf("[vgl-err] Fragment shader patching failed (0x%08X) id=0x%08X\n", (unsigned)r, (unsigned)id);
+		}
 #ifdef LOG_ERRORS
-	if (r) {
 		vgl_log("Fragment shader patching failed (%s) on shader 0x%X.\n", get_gxm_error_literal(r), id);
-		return;
-	}
 #endif
+		return GL_FALSE;
+	}
+	return GL_TRUE;
 }
 
 #define recalculate_normal_matrix() matrix4x4_normal_matrix(normal_matrix, modelview_matrix)

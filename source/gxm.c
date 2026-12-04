@@ -36,9 +36,9 @@ static uint32_t gxm_fragment_buf_size = SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZ
 static uint32_t gxm_usse_buf_size = SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE; // Fragment ring buffer size for sceGxm
 
 // Shader Patcher memory configuration
-static unsigned int shader_patcher_buffer_size = 1024 * 1024;
-static unsigned int shader_patcher_vertex_usse_size = 1024 * 1024;
-static unsigned int shader_patcher_fragment_usse_size = 1024 * 1024;
+static unsigned int shader_patcher_buffer_size = 2 * 1024 * 1024;
+static unsigned int shader_patcher_vertex_usse_size = 2 * 1024 * 1024;
+static unsigned int shader_patcher_fragment_usse_size = 3 * 1024 * 1024;
 
 void *context_host_mem[GXM_CONTEXTS_NUM]; // Context host memory memblock starting address
 void *vdm_ring_buffer_addr[GXM_CONTEXTS_NUM]; // VDM ring buffer memblock starting address
