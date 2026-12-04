@@ -120,9 +120,12 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
+#define VGL_TEX_VRAM_CUSHION (3u * 1024u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_tex_pools(size_t alignment, size_t size) {
-	void *res;
-	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+	void *res = NULL;
+	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_TEX_VRAM_CUSHION) {
+		vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+	}
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
@@ -988,7 +991,7 @@ static texture *tex_cache_at(uintptr_t base) {
 }
 #define TEX_CACHE_RUN_BLOCKS 4096
 typedef struct {
-	uint32_t need, best_cost, run_len, run_cost;
+	uint32_t need, min_cost, best_cost, run_len, run_cost;
 	uintptr_t best_lo, best_hi;
 	int head, count; // ring of the current window's blocks
 	uintptr_t base[TEX_CACHE_RUN_BLOCKS];
@@ -1024,19 +1027,22 @@ static void tex_cache_window_block(void *ctx, uintptr_t base, uint32_t size, GLb
 	w->run_len += size;
 	w->run_cost += cost;
 	// Shortest window ending here that is still large enough
-	while (w->count > 1 && w->run_len - w->size[w->head] >= w->need) {
+	while (w->count > 1 && w->run_len - w->size[w->head] >= w->need &&
+	       (!w->min_cost || w->run_cost - w->cost[w->head] >= w->min_cost)) {
 		w->run_len -= w->size[w->head];
 		w->run_cost -= w->cost[w->head];
 		w->head = (w->head + 1) % TEX_CACHE_RUN_BLOCKS;
 		w->count--;
 	}
-	if (w->run_len >= w->need && w->run_cost < w->best_cost) {
+	if (w->run_len >= w->need && w->run_cost >= w->min_cost && w->run_cost < w->best_cost) {
 		w->best_cost = w->run_cost;
 		w->best_lo = w->base[w->head];
 		w->best_hi = base + size;
 	}
 }
-uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run) {
+static uint32_t vgl_tex_cache_make_room_min_cost(vglMemType type, uint32_t size, uint32_t min_cost, GLboolean dry_run) {
+	if (!tex_cache_idle && vgl_framecount == tex_cache_empty_frame && tex_cache_upload_seq == tex_cache_empty_seq)
+		return UINT32_MAX;
 	tex_cache_addr_count = 0;
 	for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
 		if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_mem_block_usable(tex->data) < TEX_CACHE_MIN_SIZE)
@@ -1051,6 +1057,7 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 	qsort(tex_cache_addrs, tex_cache_addr_count, sizeof(tex_cache_addr), tex_cache_addr_cmp);
 	tex_cache_window *w = &tex_cache_win;
 	w->need = size + 4096 + 16; // alignment and the block's header and footer
+	w->min_cost = min_cost;
 	w->best_cost = UINT32_MAX;
 	tex_cache_window_reset(w);
 	vgl_mem_walk(type, tex_cache_window_block, tex_cache_window_reset, w);
@@ -1063,6 +1070,16 @@ uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_r
 	vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
 	vgl_tex_cache_windows++;
 	return freed;
+}
+uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run) {
+	return vgl_tex_cache_make_room_min_cost(type, size, 0, dry_run);
+}
+static inline uint32_t tex_win_min_cost(vglMemType type, size_t size) {
+	if (type != VGL_MEM_VRAM)
+		return 0;
+	size_t free_sp = vgl_mem_get_free_space(VGL_MEM_VRAM);
+	size_t target = size + VGL_TEX_VRAM_CUSHION;
+	return free_sp < target ? (uint32_t)(target - free_sp) : 0;
 }
 
 // Another thread of the application (one that makes no GL calls) asks for memory by setting
@@ -1348,6 +1365,12 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 	if (res) {
 		return res;
 	}
+	if (vgl_is_scene_open()) {
+		res = vgl_extra_mem_alloc(alignment, size);
+		if (res) {
+			return res;
+		}
+	}
 	res = gpu_alloc_mapped_aligned_after_gc(alignment, size, GL_FALSE);
 	if (res) {
 		return res;
@@ -1528,8 +1551,9 @@ static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t siz
 	/* Scattered holes: evict the cheapest contiguous window in GPU pools. */
 	static const vglMemType win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
 	for (int w = 0; w < 3; w++) {
-		uint32_t cost = vgl_tex_cache_make_room(win_types[w], size, GL_TRUE);
-		if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(win_types[w], size, GL_FALSE) != UINT32_MAX)) {
+		uint32_t min_cost = tex_win_min_cost(win_types[w], size);
+		uint32_t cost = vgl_tex_cache_make_room_min_cost(win_types[w], size, min_cost, GL_TRUE);
+		if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX)) {
 			res = vgl_memalign(alignment, size, win_types[w]);
 			if (res)
 				return res;
@@ -1579,8 +1603,9 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 	{
 		static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
 		for (int w = 0; w < 3; w++) {
-			uint32_t cost = vgl_tex_cache_make_room(tex_win_types[w], size, GL_TRUE);
-			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(tex_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
+			uint32_t min_cost = tex_win_min_cost(tex_win_types[w], size);
+			uint32_t cost = vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_TRUE);
+			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX)) {
 				res = vgl_memalign(alignment, size, tex_win_types[w]);
 				if (res)
 					return res;
@@ -1599,8 +1624,9 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 		if (!res) {
 			static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
 			for (int w = 0; w < 3 && !res; w++) {
-				uint32_t cost = vgl_tex_cache_make_room(tex_win_types[w], size, GL_TRUE);
-				if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(tex_win_types[w], size, GL_FALSE) != UINT32_MAX))
+				uint32_t min_cost = tex_win_min_cost(tex_win_types[w], size);
+				uint32_t cost = vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_TRUE);
+				if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX))
 					res = vgl_memalign(alignment, size, tex_win_types[w]);
 			}
 		}
