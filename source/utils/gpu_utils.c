@@ -112,7 +112,7 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
-#define VGL_CPU_VRAM_CUSHION (2u * 1024u * 1024u)
+#define VGL_CPU_VRAM_CUSHION (1536u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_pools(size_t alignment, size_t size) {
 	void *res = NULL;
 	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_CPU_VRAM_CUSHION) {
@@ -123,7 +123,7 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
-#define VGL_TEX_VRAM_CUSHION (4u * 1024u * 1024u)
+#define VGL_TEX_VRAM_CUSHION (2u * 1024u * 1024u)
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_tex_pools(size_t alignment, size_t size) {
 	void *res = NULL;
 	if (vgl_mem_get_free_space(VGL_MEM_VRAM) >= size + VGL_TEX_VRAM_CUSHION) {
@@ -936,9 +936,13 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 			tex_cache_empty_frame = vgl_framecount;
 			tex_cache_empty_seq = tex_cache_upload_seq;
 		}
-		vgl_tex_cache_census(vgl_tex_cache_short_census);
-		vgl_tex_cache_short_census[9] = bytes >> 10;
-		vgl_tex_cache_short_census[10] = freed >> 10;
+		static uint32_t last_short_census_frame = UINT32_MAX;
+		if (tex_cache_idle || last_short_census_frame == UINT32_MAX || vgl_framecount - last_short_census_frame >= 60u) {
+			vgl_tex_cache_census(vgl_tex_cache_short_census);
+			vgl_tex_cache_short_census[9] = bytes >> 10;
+			vgl_tex_cache_short_census[10] = freed >> 10;
+			last_short_census_frame = vgl_framecount;
+		}
 		vgl_tex_cache_shortfalls++;
 	}
 	return freed;
