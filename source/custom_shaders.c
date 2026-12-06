@@ -437,6 +437,9 @@ typedef struct {
 	SceGxmFragmentProgram *vfprog; // pow1 variant, patched for vblend/v_is_fbo_float
 	uint32_t vblend_raw;
 	GLboolean v_is_fbo_float, v_built;
+#ifdef HAVE_ACCURATE_MSAA
+	SceGxmMultisampleMode v_msaa_mode;
+#endif
 	int16_t env_word; // EnvironmentParameters (F32 vec3) in unif_fbuffer, -1 none, -2 unknown
 #endif
 #ifdef HAVE_CLUSTER_CULL
@@ -2711,13 +2714,20 @@ static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_fl
 	}
 	if (!pow1_variant_ready(p->fshader))
 		return NULL;
+#ifdef HAVE_ACCURATE_MSAA
+	if (!p->v_built || p->vblend_raw != blend_info.raw || p->v_is_fbo_float != is_fbo_float || p->v_msaa_mode != VGL_ACTIVE_MSAA_MODE) {
+#else
 	if (!p->v_built || p->vblend_raw != blend_info.raw || p->v_is_fbo_float != is_fbo_float) {
+#endif
 		SceGxmFragmentProgram *vp = NULL;
 		if (!patch_fragment_program_gles(p->fshader->variant_id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, VGL_ACTIVE_MSAA_MODE, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &vp))
 			return NULL;
 		p->vfprog = vp;
 		p->vblend_raw = blend_info.raw;
 		p->v_is_fbo_float = is_fbo_float;
+#ifdef HAVE_ACCURATE_MSAA
+		p->v_msaa_mode = VGL_ACTIVE_MSAA_MODE;
+#endif
 		p->v_built = GL_TRUE;
 	}
 	vgl_pow1_stats[2]++;

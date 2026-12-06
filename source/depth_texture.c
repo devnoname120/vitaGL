@@ -57,7 +57,11 @@ GLenum vgl_depth_texture_storage(texture *tex, GLenum target, GLint level,
     const void *data) {
     if (!tex || target!=GL_TEXTURE_2D || format!=GL_DEPTH_COMPONENT ||
         type!=GL_UNSIGNED_INT) return GL_INVALID_ENUM;
+#ifdef HAVE_ACCURATE_MSAA
+    if (data || tex->use_mips) return GL_INVALID_OPERATION;
+#else
     if (msaa_mode!=SCE_GXM_MULTISAMPLE_NONE || data || tex->use_mips) return GL_INVALID_OPERATION;
+#endif
     /* All observed surfaces are 512/1024-square. Reject unsupported row
      * layouts instead of creating a texture/depth-stride mismatch. */
     if (level || border || width<=0 || height<=0 || width>GXM_TEX_MAX_SIZE ||
