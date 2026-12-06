@@ -255,17 +255,27 @@ char vgl_file_cache_path[256];
 #endif
 #ifdef HAVE_ACCURATE_MSAA
 #define setup_frag_program_checked(ret_stmt) \
-	if (!p->fprog || (p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float) || p->msaa_mode != VGL_ACTIVE_MSAA_MODE) { \
-		SceGxmFragmentProgram *new_fprog = NULL; \
-		if (!patch_fragment_program_gles(p->fshader->id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, VGL_ACTIVE_MSAA_MODE, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &new_fprog)) { \
-			ret_stmt; \
+	{ \
+		const SceGxmMultisampleMode active_msaa = VGL_ACTIVE_MSAA_MODE; \
+		if (p->fprog && ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float))) { \
+			p->fprog_msaa[0] = p->fprog_msaa[1] = p->fprog_msaa[2] = NULL; \
+			p->fprog = NULL; \
+		} else if (!p->fprog || p->msaa_mode != active_msaa) { \
+			p->fprog = p->fprog_msaa[active_msaa]; \
+			p->msaa_mode = active_msaa; \
 		} \
-		p->fprog = new_fprog; \
-		p->is_fbo_float = is_fbo_float; \
-		p->blend_info.raw = blend_info.raw; \
-		p->msaa_mode = VGL_ACTIVE_MSAA_MODE; \
+		if (!p->fprog) { \
+			SceGxmFragmentProgram *new_fprog = NULL; \
+			if (!patch_fragment_program_gles(p->fshader->id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, active_msaa, &blend_info.info, (SceGxmProgram *)p->vshader->prog, p->has_texcoord_remap ? p->texcoord_map : NULL, &new_fprog)) { \
+				ret_stmt; \
+			} \
+			p->fprog = new_fprog; \
+			p->fprog_msaa[active_msaa] = new_fprog; \
+			p->is_fbo_float = is_fbo_float; \
+			p->blend_info.raw = blend_info.raw; \
+			p->msaa_mode = active_msaa; \
+		} \
 	} \
-	if (!p->fprog) { ret_stmt; } \
 	set_frag_program_variant();
 #else
 #define setup_frag_program_checked(ret_stmt) \
@@ -404,6 +414,7 @@ typedef struct {
 	SceGxmFragmentProgram *fprog;
 #ifdef HAVE_ACCURATE_MSAA
 	SceGxmMultisampleMode msaa_mode;
+	SceGxmFragmentProgram *fprog_msaa[3];
 #endif
 	blend_config blend_info;
 	GLuint attr_num;
@@ -3573,6 +3584,9 @@ GLuint glCreateProgram(void) {
 #endif
 #ifdef HAVE_ACCURATE_MSAA
 			progs[i].msaa_mode = VGL_ACTIVE_MSAA_MODE;
+			progs[i].fprog_msaa[0] = NULL;
+			progs[i].fprog_msaa[1] = NULL;
+			progs[i].fprog_msaa[2] = NULL;
 #endif
 			for (j = 0; j < VERTEX_ATTRIBS_NUM; j++) {
 				progs[i].attr[j].regIndex = 0xDEAD;
@@ -3672,10 +3686,20 @@ void glDeleteProgram(GLuint prog) {
 	// Releasing both vertex and fragment programs from sceGxmShaderPatcher
 	if (p->status) {
 		sceGxmFinish(gxm_context);
+#ifdef HAVE_ACCURATE_MSAA
+		for (int m = 0; m < 3; m++) {
+			if (p->fprog_msaa[m]) {
+				sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->fprog_msaa[m]);
+				p->fprog_msaa[m] = NULL;
+			}
+		}
+		p->fprog = NULL;
+#else
 		if (p->fprog) {
 			sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->fprog);
 			p->fprog = NULL;
 		}
+#endif
 #ifdef HAVE_POW1_VARIANT
 		if (p->vfprog) {
 			sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->vfprog);
@@ -4443,6 +4467,8 @@ void glLinkProgram(GLuint progr) {
 		p->is_fbo_float = is_fbo_float;
 #ifdef HAVE_ACCURATE_MSAA
 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE;
+		p->fprog_msaa[0] = p->fprog_msaa[1] = p->fprog_msaa[2] = NULL;
+		p->fprog_msaa[VGL_ACTIVE_MSAA_MODE] = p->fprog;
 #endif
 
 		// Populating current blend settings
