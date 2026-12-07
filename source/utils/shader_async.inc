@@ -427,11 +427,14 @@ static void shd_async_load_config(void) {
 		return;
 	vgl_shader_async_cfg_loaded = GL_TRUE;
 	char buf[32] = {0};
-	SceUID fd = sceIoOpen("ux0:data/bioshock/loader/shader_async.txt", SCE_O_RDONLY, 0);
-	if (fd < 0 && vgl_shader_cache_path[0]) {
+	SceUID fd = -1;
+	if (vgl_shader_cache_path[0]) {
 		char alt[300];
 		snprintf(alt, sizeof(alt), "%s/shader_async.txt", vgl_shader_cache_path);
 		fd = sceIoOpen(alt, SCE_O_RDONLY, 0);
+	}
+	if (fd < 0 && (!vgl_shader_cache_path[0] || strstr(vgl_shader_cache_path, "BIOSHOCK") != NULL)) {
+		fd = sceIoOpen("ux0:data/bioshock/loader/shader_async.txt", SCE_O_RDONLY, 0);
 	}
 	if (fd >= 0) {
 		int n = sceIoRead(fd, buf, sizeof(buf) - 1);
