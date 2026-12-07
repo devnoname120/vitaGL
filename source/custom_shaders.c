@@ -3391,15 +3391,15 @@ void glCompileShader(GLuint handle) {
 	}
 #endif
 
+	// If we use VGL_MODE_POSTPONED, we compile shaders in glLinkProgram
+	if (s->is_glsl && glsl_sema_mode == VGL_MODE_POSTPONED)
+		return;
+
 	// Preprocess GLSL upfront (shrinks 75 KB megashaders to ~4.7 KB immediately)
 	if (s->is_glsl) {
 		if (!glsl_preprocess_shader(s))
 			return;
 	}
-
-	// If we use VGL_MODE_POSTPONED, we compile shaders in glLinkProgram
-	if (s->is_glsl && glsl_sema_mode == VGL_MODE_POSTPONED)
-		return;
 	
 #ifdef HAVE_SHADER_CACHE
 	char fname[256];
