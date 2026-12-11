@@ -167,7 +167,7 @@ uint8_t *vgl_reserve_data_pool(uint32_t size) {
 		circular_data_pool_ptr[vgl_circular_idx] = res + size;
 		return res;
 	}
-	res = (uint8_t *)gpu_alloc_mapped_for_cpu(size);
+	res = (uint8_t *)gpu_alloc_mapped_aligned_for_scratch(MEM_ALIGNMENT, size);
 #ifdef LOG_ERRORS
 	if (!res) {
 		vgl_log("%s:%d gpu_alloc_mapped_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);

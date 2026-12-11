@@ -552,11 +552,19 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
 	} else
 #endif
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-	if (gpu_buf->scratch)
+	if (gpu_buf->scratch) {
 		gpu_buf->ptr = vgl_reserve_data_pool(size);
-	else
+	} else
 #endif
-		gpu_buf->ptr = gpu_buf->alloc_func(size);	
+	if (usage == GL_DYNAMIC_DRAW || usage == GL_STREAM_DRAW) {
+		gpu_buf->ptr = gpu_alloc_mapped_for_cpu_pools_only(size);
+		if (!gpu_buf->ptr)
+			gpu_buf->ptr = try_circular_pool_vbo((size_t)size);
+		if (!gpu_buf->ptr)
+			gpu_buf->ptr = gpu_buf->alloc_func(size);
+	} else {
+		gpu_buf->ptr = gpu_buf->alloc_func(size);
+	}
 
 	if (!gpu_buf->ptr && (usage == GL_DYNAMIC_DRAW || usage == GL_STREAM_DRAW)) {
 		gpu_buf->ptr = try_circular_pool_vbo((size_t)size);
@@ -626,11 +634,21 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
 #ifndef BUFFERS_SPEEDHACK
 	// Allocating a new buffer
 	if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+		uint8_t *ptr = NULL;
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
-#else
-		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
+		if (gpu_buf->scratch) {
+			ptr = vgl_reserve_data_pool(gpu_buf->size);
+		} else
 #endif
+		if (gpu_buf->usage == GL_DYNAMIC_DRAW || gpu_buf->usage == GL_STREAM_DRAW) {
+			ptr = (uint8_t *)gpu_alloc_mapped_for_cpu_pools_only(gpu_buf->size);
+			if (!ptr)
+				ptr = (uint8_t *)try_circular_pool_vbo((size_t)gpu_buf->size);
+			if (!ptr)
+				ptr = gpu_buf->alloc_func(gpu_buf->size);
+		} else {
+			ptr = gpu_buf->alloc_func(gpu_buf->size);
+		}
 
 		if (!ptr && (gpu_buf->usage == GL_DYNAMIC_DRAW || gpu_buf->usage == GL_STREAM_DRAW))
 			ptr = (uint8_t *)try_circular_pool_vbo((size_t)gpu_buf->size);
@@ -713,11 +731,21 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
 	 * a new store instead of racing the GPU or stalling every streamed map. */
 	if (gpu_buf->last_frame != OBJ_NOT_USED &&
 	    vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ) {
+		void *ptr = NULL;
 #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
-		void *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
-#else
-		void *ptr = gpu_buf->alloc_func(gpu_buf->size);
+		if (gpu_buf->scratch) {
+			ptr = vgl_reserve_data_pool(gpu_buf->size);
+		} else
 #endif
+		if (gpu_buf->usage == GL_DYNAMIC_DRAW || gpu_buf->usage == GL_STREAM_DRAW) {
+			ptr = gpu_alloc_mapped_for_cpu_pools_only(gpu_buf->size);
+			if (!ptr)
+				ptr = try_circular_pool_vbo((size_t)gpu_buf->size);
+			if (!ptr)
+				ptr = gpu_buf->alloc_func(gpu_buf->size);
+		} else {
+			ptr = gpu_buf->alloc_func(gpu_buf->size);
+		}
 		if (!ptr && (gpu_buf->usage == GL_DYNAMIC_DRAW || gpu_buf->usage == GL_STREAM_DRAW))
 			ptr = try_circular_pool_vbo((size_t)gpu_buf->size);
 		if (!ptr) {

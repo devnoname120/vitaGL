@@ -348,6 +348,9 @@ extern "C" {
 #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT                0x83F1
 #define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT                0x83F2
 #define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT                0x83F3
+#define VGL_COMPRESSED_PRESWIZZLED_UBC1                 0x8F10
+#define VGL_COMPRESSED_PRESWIZZLED_UBC2                 0x8F11
+#define VGL_COMPRESSED_PRESWIZZLED_UBC3                 0x8F12
 #define GL_TEXTURE0                                     0x84C0
 #define GL_TEXTURE1                                     0x84C1
 #define GL_TEXTURE2                                     0x84C2

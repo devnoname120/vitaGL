@@ -73,7 +73,9 @@ static GLubyte *extensions[] = {
 	"GL_OES_depth24",
 	"GL_OES_framebuffer_object",
 	"GL_OES_get_program_binary",
+#ifndef HAVE_BIOSHOCK_RENDERER
 	"GL_OES_mapbuffer",
+#endif
 	"GL_OES_packed_depth_stencil",
 	"GL_OES_rgb8_rgba8",
 	"GL_OES_texture_float",

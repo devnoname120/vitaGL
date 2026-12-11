@@ -36,6 +36,7 @@ extern uint32_t vgl_framecount; // Current frame number since application starte
 
 // Alloc a generic memblock into sceGxm mapped memory with alignment
 void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size);
+void *gpu_alloc_mapped_aligned_for_scratch(size_t alignment, size_t size);
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
 void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size);
 
@@ -43,6 +44,8 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size);
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_for_gpu(size_t size) {
 	return gpu_alloc_mapped_aligned_for_gpu(MEM_ALIGNMENT, size);
 }
+void *gpu_alloc_mapped_for_gpu_pools_only(size_t size);
+void *gpu_alloc_mapped_for_cpu_pools_only(size_t size);
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_for_evictable_tex(size_t size) {
 	return gpu_alloc_mapped_aligned_for_evictable_tex(MEM_ALIGNMENT, size);
 }
@@ -146,6 +149,9 @@ void gpu_alloc_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, 
 // Alloc a compresseed texture
 void gpu_alloc_compressed_texture(int32_t level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed);
 
+// Alloc a pre-swizzled compressed mipchain in a single shot
+void gpu_alloc_preswizzled_mipchain(uint32_t w, uint32_t h, uint32_t num_mips, SceGxmTextureFormat format, uint32_t total_size, const void *data, texture *tex);
+
 // Alloc a compressed cube texture
 void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed, int index);
 
@@ -171,9 +177,11 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture 
 			if (tex != &texture_slots[0])
 				tex->gxm_tex = texture_slots[0].gxm_tex;
 			tex->last_frame = OBJ_NOT_USED;
+			tex->is_ui_tex = 0;
 			return;
 		}
 		vgl_tex_cache_unlink(tex);
+		tex->is_ui_tex = 0;
 #endif
 #ifndef TEXTURES_SPEEDHACK
 		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {

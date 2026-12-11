@@ -398,7 +398,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
 #ifdef HAVE_CLUSTER_CULL
 	vgl_index_opt_runs = -1;
 #endif
-#ifdef HAVE_INDEX_REORDER
+#if defined(HAVE_INDEX_REORDER) || defined(HAVE_CLUSTER_CULL)
 	if (gpu_buf && mode == GL_TRIANGLES && type == GL_UNSIGNED_SHORT && type != GL_UNSIGNED_BYTE)
 		src = (uint16_t *)vgl_index_opt_lookup(gpu_buf, (uint32_t)gl_indices, count, src);
 #endif
@@ -652,6 +652,7 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
 		_vglDrawObjects_CustomShadersIMPL();
 		sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, index_object, count);
 	} else if (ffp_vertex_attrib_state & (1 << FFP_ATTRIB_POSITION)) {
+		vgl_reset_gxm_state_cache();
 		reload_ffp_shaders(NULL, NULL, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
 		if (ffp_vertex_attrib_state & (1 << FFP_ATTRIB_TEX0)) {
 			if (texture_slots[tex_unit->tex_id[0]].status != TEX_VALID)

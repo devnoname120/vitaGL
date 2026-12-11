@@ -179,7 +179,7 @@ static int frame_purge_clean_idx = 1;
 SceUID gc_mutex[2];
 static int gc_thread_priority = 0x10000100;
 static int gc_thread_affinity = 0;
-static uint8_t gxm_display_rt_size = 1; // Number of scenes per frame to use for the display rendertarget
+static uint8_t gxm_display_rt_size = 4; // Number of scenes per frame to use for the display rendertarget
 static uint8_t gxm_fbo_rt_size = 1; // Number of scenes per frame to use for framebuffers rendertargets
 #ifdef HAVE_PTHREAD
 pthread_t gc_thread;
@@ -397,6 +397,13 @@ GLboolean start_shader_compiler(void) {
 #endif
 	}
 
+	if (is_shark_online) {
+#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
+		shark_install_log_cb(shark_log_cb);
+		shark_set_warnings_level(SHARK_WARN_HIGH);
+#endif
+	}
+
 	return is_shark_online;
 }
 
@@ -421,13 +428,7 @@ void init_gxm(void) {
 	sceRazorGpuCaptureEnableSalvage("ux0:data/vitagl_gpucrash.sgx");
 #endif
 
-	// Initializing runtime shader compiler
-	if (start_shader_compiler()) {
-#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
-		shark_install_log_cb(shark_log_cb);
-		shark_set_warnings_level(SHARK_WARN_HIGH);
-#endif
-	}
+	// Runtime shader compiler is loaded lazily on first cache miss.
 
 #ifndef HAVE_SINGLE_THREADED_GC
 	// Initializing garbage collector
@@ -785,6 +786,7 @@ void scene_reset(void) {
 		}
 
 		// Setting back current viewport if enabled cause sceGxm will reset it at sceGxmEndScene call
+		vgl_reset_gxm_state_cache();
 		if (old_framebuffer != in_use_framebuffer) {
 			dirty_scissor_state = GL_TRUE;
 			old_framebuffer = in_use_framebuffer;
@@ -807,7 +809,15 @@ void scene_reset(void) {
 		}
 #else
 		dirty_scissor_state = GL_TRUE;
+#ifdef HAVE_DEPTH_TEXTURES
+		{
+			extern unsigned ml_experiment_knobs2 __attribute__((weak));
+			const GLboolean bypass_scissor_fix = (&ml_experiment_knobs2 && (__atomic_load_n(&ml_experiment_knobs2, __ATOMIC_RELAXED) & 0x00100000u)) ? GL_TRUE : GL_FALSE;
+			skip_scissor_invalidation = (!bypass_scissor_fix && in_use_framebuffer && vgl_depth_framebuffer_has_texture(in_use_framebuffer)) ? GL_FALSE : GL_TRUE;
+		}
+#else
 		skip_scissor_invalidation = GL_TRUE;
+#endif
 #endif
 	}
 	

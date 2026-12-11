@@ -1464,6 +1464,23 @@ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum in
 		case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
 			tex_format = SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR;
 			break;
+		case VGL_COMPRESSED_PRESWIZZLED_UBC1:
+		case VGL_COMPRESSED_PRESWIZZLED_UBC2:
+		case VGL_COMPRESSED_PRESWIZZLED_UBC3:
+			if (internalFormat == VGL_COMPRESSED_PRESWIZZLED_UBC1)
+				tex_format = SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR;
+			else if (internalFormat == VGL_COMPRESSED_PRESWIZZLED_UBC2)
+				tex_format = SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR;
+			else
+				tex_format = SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR;
+			tex->format = tex_format;
+			gpu_alloc_preswizzled_mipchain(width, height, border > 0 ? (uint32_t)border : 1u, tex_format, imageSize, data, tex);
+			vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+			vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+			vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
+			vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+			vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+			return;
 		case GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG:
 			tex_format = SCE_GXM_TEXTURE_FORMAT_PVRT2BPP_1BGR;
 			break;

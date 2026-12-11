@@ -990,6 +990,7 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
 	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
 
 	// Set framebuffer blit shader
+	vgl_reset_gxm_state_cache();
 	sceGxmSetVertexProgram(gxm_context, blit_vertex_program_patched);
 	if (is_fbo_float) {
 		sceGxmSetFragmentProgram(gxm_context, blit_fragment_program_float_patched);

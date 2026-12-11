@@ -581,6 +581,15 @@ static GLboolean shd_get_stage_decls(const shader *s, shd_decl_info *out) {
 	return GL_FALSE;
 }
 
+#define SHD_ASYNC_MAX_JOBS 256u
+#define SHD_MAX_JOB_MATS   32u
+#define SHD_MAX_JOB_UBOS   8u
+
+typedef struct {
+	uint8_t idx;
+	char name[128];
+} shd_job_ubo;
+
 /* Serialize raw compiled GXP + reflection metadata on the worker thread (matches serialize_shader). */
 static void *shd_worker_serialize(const void *gxp, uint32_t gxp_size,
                                   const uint32_t *mat_indices, uint32_t mat_count,
@@ -588,11 +597,19 @@ static void *shd_worker_serialize(const void *gxp, uint32_t gxp_size,
 #ifdef HAVE_GLSL_TEXTURE_SIZE
                                   const glsl_samplers_info *sized_samplers, uint8_t sized_samplers_num,
 #endif
+                                  const shd_job_ubo *ubos, uint32_t ubo_count,
                                   uint32_t *out_sz) {
-	size_t sz = (1u + mat_count) * sizeof(uint32_t) + sizeof(binds_map) + gxp_size;
+	if (ubo_count > 16u)
+		ubo_count = 16u;
+	size_t sz = (1u + mat_count) * sizeof(uint32_t) + sizeof(binds_map) + sizeof(uint8_t) + gxp_size;
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 	sz += sizeof(uint8_t) + sizeof(glsl_samplers_info) * sized_samplers_num;
 #endif
+	for (uint32_t i = 0; i < ubo_count; i++) {
+		size_t nlen = strlen(ubos[i].name);
+		if (nlen > 127u) nlen = 127u;
+		sz += 2u + nlen;
+	}
 	uint8_t *buf = (uint8_t *)malloc(sz);
 	if (!buf)
 		return NULL;
@@ -612,19 +629,21 @@ static void *shd_worker_serialize(const void *gxp, uint32_t gxp_size,
 		p += sizeof(glsl_samplers_info) * sized_samplers_num;
 	}
 #endif
+	*p++ = (uint8_t)ubo_count;
+	for (uint32_t i = 0; i < ubo_count; i++) {
+		size_t nlen = strlen(ubos[i].name);
+		if (nlen > 127u) nlen = 127u;
+		*p++ = ubos[i].idx;
+		*p++ = (uint8_t)nlen;
+		if (nlen) {
+			memcpy(p, ubos[i].name, nlen);
+			p += nlen;
+		}
+	}
 	memcpy(p, gxp, gxp_size);
 	*out_sz = (uint32_t)sz;
 	return buf;
 }
-
-#define SHD_ASYNC_MAX_JOBS 256u
-#define SHD_MAX_JOB_MATS   32u
-#define SHD_MAX_JOB_UBOS   8u
-
-typedef struct {
-	uint8_t idx;
-	char name[128];
-} shd_job_ubo;
 
 typedef struct {
 	uint8_t state; /* 0=free, 1=queued, 2=compiling, 3=done */
@@ -730,10 +749,12 @@ static int shd_worker_main(SceSize args, void *argp) {
 		shd_job_ubo ubo_list[SHD_MAX_JOB_UBOS];
 
 		sceKernelLockLwMutex(&shd_shark_mutex, 1, NULL);
-		const SceGxmProgram *compiled = shark_compile_shader_extended(
+		if (!is_shark_online)
+			start_shader_compiler();
+		const SceGxmProgram *compiled = is_shark_online ? shark_compile_shader_extended(
 			j->cg_src, &gxp_sz,
 			j->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER,
-			j->opt_level, j->fastmath, j->fastprecision, j->fastint);
+			j->opt_level, j->fastmath, j->fastprecision, j->fastint) : NULL;
 		if (compiled && gxp_sz > 0) {
 			gxp_copy = malloc(gxp_sz);
 			if (gxp_copy) {
@@ -782,13 +803,14 @@ static int shd_worker_main(SceSize args, void *argp) {
 
 		/* Write directly to shaders_v2.pak on the worker thread (zero GL-thread disk stall). */
 #if defined(HAVE_SHADER_CACHE) && defined(HAVE_SHADER_PACK)
-		if (gxp_copy && j->stage_hash && ubo_cnt == 0) {
+		if (gxp_copy && j->stage_hash) {
 			uint32_t ser_sz = 0;
 			void *ser = shd_worker_serialize(
 				gxp_copy, gxp_sz, mat_idx, mat_cnt, &j->semantics,
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 				j->sized_samplers, j->sized_samplers_num,
 #endif
+				ubo_list, ubo_cnt,
 				&ser_sz);
 			if (ser) {
 				shd_pack_append_with_alias(vgl_shader_cache_path, j->stage_hash, j->raw_hash, ser, ser_sz);

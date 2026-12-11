@@ -204,6 +204,7 @@ typedef struct texture {
 	uint32_t async_gen; // Bumped on evict/delete/re-upload to invalidate stale worker reads
 	uint16_t proxy_slot; // 0xFFFF = none
 	uint8_t async_state; // 0 = resident/sync, 1 = proxy idle, 2 = queued/reading
+	uint8_t is_ui_tex; // 1 = 2D HUD/menu RGBA8 UI texture protected from gameplay eviction
 #endif
 	uint8_t status;
 	uint8_t mip_count;
@@ -255,16 +256,21 @@ extern uint8_t vgl_tex_async_mode;
 void vgl_tex_async_request(struct texture *tex);
 void vgl_tex_async_cancel(struct texture *tex);
 void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, struct texture *tex);
+void vgl_tex_note_2d_ui_draw(struct texture *tex);
 // The content is about to change: the stored copy no longer matches
 #define tex_cache_modified(tex) (tex)->stored = GL_FALSE;
 #define mark_as_cacheable(tex) vgl_tex_cache_link(tex);
 #define restore_tex_cache(tex) \
-	if ((tex)->async_state) { \
-		if ((tex)->async_state == 1) \
-			vgl_tex_async_request(tex); \
-	} else if ((tex)->last_frame == OBJ_CACHED) { \
-		vgl_tex_cache_restore(tex); \
-	}
+	do { \
+		if (!(tex)->is_ui_tex && is_rendering_display && (!depth_test_state || (blend_state && !depth_mask_state && !cull_face_state))) \
+			vgl_tex_note_2d_ui_draw(tex); \
+		if ((tex)->async_state) { \
+			if ((tex)->async_state == 1) \
+				vgl_tex_async_request(tex); \
+		} else if ((tex)->last_frame == OBJ_CACHED) { \
+			vgl_tex_cache_restore(tex); \
+		} \
+	} while (0)
 #define vgl_bind_frag_tex(ctx, unit, tex) \
 	do { \
 		if ((tex)->async_state) \
@@ -276,12 +282,16 @@ void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, struct texture *
 	} while (0)
 #define vgl_mark_tex_used(tex) \
 	do { \
-		if (!(tex)->async_state && (tex)->last_frame != OBJ_CACHED) \
+		if (!(tex)->async_state && (tex)->last_frame != OBJ_CACHED && (tex)->last_frame != vgl_framecount) \
 			(tex)->last_frame = vgl_framecount; \
 	} while (0)
 #else
 #define vgl_bind_frag_tex(ctx, unit, tex) sceGxmSetFragmentTexture((ctx), (unit), &(tex)->gxm_tex)
-#define vgl_mark_tex_used(tex) (tex)->last_frame = vgl_framecount
+#define vgl_mark_tex_used(tex) \
+	do { \
+		if ((tex)->last_frame != vgl_framecount) \
+			(tex)->last_frame = vgl_framecount; \
+	} while (0)
 #endif
 
 extern GLboolean vgl_transfer_pending;
@@ -342,7 +352,7 @@ extern int NEW_DISPLAY_HEIGHT; // Requested new display height in pixels
 
 // Custom shaders pipeline shader cache settings
 #ifdef HAVE_SHADER_CACHE
-#define SHADER_CACHE_MAGIC 3
+#define SHADER_CACHE_MAGIC 4
 extern char vgl_shader_cache_path[256];
 #endif
 
@@ -496,6 +506,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported 
 
 extern size_t max_vcache_size;
 extern size_t max_fcache_size;
+void vgl_reset_gxm_state_cache(void);
 static inline __attribute__((always_inline)) GLboolean patch_vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
 	int r = vglCreateVertexProgram(id, attr, attr_num, stream, stream_num, prog);
 	if (r || !*prog) {
@@ -778,8 +789,8 @@ extern int32_t vgl_index_opt_runs;
 extern uint32_t vgl_index_opt_run[][2];
 #endif
 GLboolean vgl_is_scene_open(void);
-#ifdef HAVE_INDEX_REORDER
-// index_opt.c: reordered copy of a static triangle-list index range (or src)
+#if defined(HAVE_INDEX_REORDER) || defined(HAVE_CLUSTER_CULL)
+// index_opt.c: reordered copy of a static triangle-list index range (or src) and cluster culling
 const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t count, const uint16_t *src);
 void vgl_index_opt_invalidate(const vbo *buf);
 GLboolean vgl_index_opt_has_entries(void);

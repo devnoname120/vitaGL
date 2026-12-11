@@ -109,6 +109,9 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+#endif
 	return res;
 }
 
@@ -117,6 +120,9 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+#endif
 	return res;
 }
 
@@ -173,6 +179,18 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
 	return res;
 }
 
+void *gpu_alloc_mapped_aligned_for_scratch(size_t alignment, size_t size) {
+	return gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
+}
+
+void *gpu_alloc_mapped_for_gpu_pools_only(size_t size) {
+	return gpu_alloc_mapped_aligned_for_gpu_pools(MEM_ALIGNMENT, size);
+}
+
+void *gpu_alloc_mapped_for_cpu_pools_only(size_t size) {
+	return gpu_alloc_mapped_aligned_for_cpu_pools(MEM_ALIGNMENT, size);
+}
+
 static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_inner(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_gpu_pools(alignment, size);
 	if (!res)
@@ -210,11 +228,26 @@ static uint32_t tex_cache_upload_seq = 0;
 // Not worth a file
 #define TEX_CACHE_MIN_SIZE (16 * 1024)
 static uint32_t async_alloc_backoff_until = 0;
+static uint32_t async_alloc_backoff_min_size = 0;
+static uint32_t tex_win_fail_frame = UINT32_MAX, tex_win_fail_seq = UINT32_MAX, tex_win_fail_min_size = 0;
 
-void vgl_tex_cache_unlink(texture *tex) {
+void vgl_tex_note_2d_ui_draw(texture *tex) {
+	if (!tex || tex == &texture_slots[0] || tex->is_ui_tex)
+		return;
+	if (depth_test_state && (cur_vao->vertex_attrib_vbo[0] || tex->mip_count > 1))
+		return;
+	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+	if ((fmt & 0x9F000000u) != SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8)
+		return;
+	uint32_t w = sceGxmTextureGetWidth(&tex->gxm_tex);
+	uint32_t h = sceGxmTextureGetHeight(&tex->gxm_tex);
+	if (w >= 128u && h >= 128u)
+		tex->is_ui_tex = 1;
+}
+
+static void tex_cache_unlink_keep_backoff(texture *tex) {
 	if (!tex->prev && !tex->next && vgl_uncached_tex_head != tex)
 		return;
-	async_alloc_backoff_until = 0;
 	if (tex == vgl_uncached_tex_head)
 		vgl_uncached_tex_head = tex->next;
 	if (tex == vgl_uncached_tex_tail)
@@ -227,9 +260,19 @@ void vgl_tex_cache_unlink(texture *tex) {
 	tex->prev = NULL;
 }
 
+void vgl_tex_cache_unlink(texture *tex) {
+	if (!tex->prev && !tex->next && vgl_uncached_tex_head != tex)
+		return;
+	async_alloc_backoff_until = 0;
+	async_alloc_backoff_min_size = 0;
+	tex_win_fail_frame = UINT32_MAX;
+	tex_win_fail_min_size = 0;
+	tex_cache_unlink_keep_backoff(tex);
+}
+
 // (Re)inserts a texture as the newest one in memory
 void vgl_tex_cache_link(texture *tex) {
-	vgl_tex_cache_unlink(tex);
+	tex_cache_unlink_keep_backoff(tex);
 	tex->upload_frame = vgl_framecount;
 	tex->upload_seq = ++tex_cache_upload_seq;
 	tex->stored = GL_FALSE;
@@ -307,7 +350,7 @@ static volatile uint32_t async_ready_head = 0, async_ready_tail = 0;
 static SceUID async_sema = -1, async_thread = -1, async_pack_fd = -1;
 
 void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size);
-static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size);
+static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size, GLboolean is_ui_tex);
 
 static void tex_async_load_config(void) {
 	if (tex_async_mode_loaded)
@@ -374,17 +417,18 @@ static GLboolean tex_extract_proxy_pixels(texture *tex, uint32_t *tmp_out, uint3
 	GLboolean is_pvrtc4 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP);
 	GLboolean is_pvrtc2 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP && w >= 16u);
 	GLboolean is_ubc1 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1);
+	GLboolean is_ubc2 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2);
 	GLboolean is_ubc3 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC3);
 	GLboolean is_rgba8 = (base == SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8);
-	if (!is_pvrtc4 && !is_pvrtc2 && !is_ubc1 && !is_ubc3 && !is_rgba8)
+	if (!is_pvrtc4 && !is_pvrtc2 && !is_ubc1 && !is_ubc2 && !is_ubc3 && !is_rgba8)
 		return GL_FALSE;
 	uint32_t dim = (vgl_tex_async_mode == 2) ? 4u : 16u;
 	if (is_pvrtc4) {
 		vgl_proxy_from_pvrtc4(tex->data, w, h, tmp_out, dim);
 	} else if (is_pvrtc2) {
 		vgl_proxy_from_pvrtc2(tex->data, w, h, tmp_out, dim);
-	} else if (is_ubc1 || is_ubc3) {
-		vgl_proxy_from_ubc(tex->data, w, h, is_ubc3 ? 1 : 0, tmp_out, dim);
+	} else if (is_ubc1 || is_ubc2 || is_ubc3) {
+		vgl_proxy_from_ubc(tex->data, w, h, is_ubc3 ? 1 : (is_ubc2 ? 2 : 0), tmp_out, dim);
 	} else {
 		int is_swiz = (sceGxmTextureGetType(&tex->gxm_tex) != SCE_GXM_TEXTURE_LINEAR);
 		vgl_proxy_from_rgba8(tex->data, w, h, is_swiz, tmp_out, dim);
@@ -415,8 +459,103 @@ static GLboolean tex_commit_proxy(texture *tex, const uint32_t *tmp, uint32_t di
 	return GL_TRUE;
 }
 
+#define TEX_WB_CAP 64u
+#define TEX_WB_MAX_BYTES (6u * 1024u * 1024u)
+typedef struct {
+	uint64_t off;
+	uint32_t total;
+	uint8_t *buf;
+	tex_cache_record rec;
+} tex_wb_entry;
+static tex_wb_entry tex_wb_q[TEX_WB_CAP];
+static volatile uint32_t tex_wb_head = 0, tex_wb_tail = 0, tex_wb_bytes = 0;
+
+static SceKernelLwMutexWork tex_wb_mutex, tex_io_mutex;
+static uint32_t tex_wb_mutex_state = 0, tex_io_mutex_state = 0;
+
+static void tex_wb_lock(void) {
+	if (__atomic_load_n(&tex_wb_mutex_state, __ATOMIC_ACQUIRE) != 2u) {
+		uint32_t expected = 0u;
+		if (__atomic_compare_exchange_n(&tex_wb_mutex_state, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			sceKernelCreateLwMutex(&tex_wb_mutex, "vgl tex wb", 0, 0, NULL);
+			__atomic_store_n(&tex_wb_mutex_state, 2u, __ATOMIC_RELEASE);
+		} else {
+			while (__atomic_load_n(&tex_wb_mutex_state, __ATOMIC_ACQUIRE) != 2u)
+				sceKernelDelayThread(10);
+		}
+	}
+	sceKernelLockLwMutex(&tex_wb_mutex, 1, NULL);
+}
+static void tex_wb_unlock(void) { sceKernelUnlockLwMutex(&tex_wb_mutex, 1); }
+
+static void tex_io_lock(void) {
+	if (__atomic_load_n(&tex_io_mutex_state, __ATOMIC_ACQUIRE) != 2u) {
+		uint32_t expected = 0u;
+		if (__atomic_compare_exchange_n(&tex_io_mutex_state, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			sceKernelCreateLwMutex(&tex_io_mutex, "vgl tex io", 0, 0, NULL);
+			__atomic_store_n(&tex_io_mutex_state, 2u, __ATOMIC_RELEASE);
+		} else {
+			while (__atomic_load_n(&tex_io_mutex_state, __ATOMIC_ACQUIRE) != 2u)
+				sceKernelDelayThread(10);
+		}
+	}
+	sceKernelLockLwMutex(&tex_io_mutex, 1, NULL);
+}
+static void tex_io_unlock(void) { sceKernelUnlockLwMutex(&tex_io_mutex, 1); }
+
+static void tex_cache_append_index_locked(tex_cache_record rec);
+static void tex_wb_flush_index_worker(void);
+
+static GLboolean tex_wb_has_pending(void) {
+	return __atomic_load_n(&tex_wb_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&tex_wb_tail, __ATOMIC_RELAXED);
+}
+
+static GLboolean tex_wb_try_read(uint64_t where, uint8_t *dst, uint32_t orig_size) {
+	uint64_t target_off = where >> 24;
+	GLboolean found = GL_FALSE;
+	tex_wb_lock();
+	uint32_t head = tex_wb_head;
+	for (uint32_t i = tex_wb_tail; i != head; i++) {
+		tex_wb_entry *e = &tex_wb_q[i & (TEX_WB_CAP - 1u)];
+		if (e->off == target_off && e->buf && e->total == (uint32_t)sizeof(tex_pack_hdr) + orig_size) {
+			vgl_fast_memcpy(dst, e->buf + sizeof(tex_pack_hdr), orig_size);
+			found = GL_TRUE;
+			break;
+		}
+	}
+	tex_wb_unlock();
+	return found;
+}
+
+static void tex_wb_drain_one_worker(void) {
+	tex_wb_lock();
+	uint32_t tail = tex_wb_tail;
+	if (tail == tex_wb_head) {
+		tex_wb_unlock();
+		return;
+	}
+	tex_wb_entry e = tex_wb_q[tail & (TEX_WB_CAP - 1u)];
+	tex_wb_unlock();
+
+	tex_io_lock();
+	if (tex_cache_pack >= 0 && e.buf && e.total > 0) {
+		sceIoPwrite(tex_cache_pack, e.buf, e.total, (SceOff)e.off);
+		tex_cache_append_index_locked(e.rec);
+	}
+	tex_io_unlock();
+
+	tex_wb_lock();
+	tex_wb_bytes -= e.total;
+	__atomic_store_n(&tex_wb_tail, tail + 1u, __ATOMIC_RELEASE);
+	tex_wb_unlock();
+
+	free(e.buf);
+}
+
 static GLboolean tex_cache_read_fd(SceUID fd, uint64_t where, uint8_t *dst, uint32_t orig_size,
 	GLboolean dst_is_uncached, const volatile uint32_t *gen_ptr, uint32_t expect_gen) {
+	if (tex_wb_try_read(where, dst, orig_size))
+		return GL_TRUE;
 	SceOff off = (SceOff)(where >> 24);
 	tex_pack_hdr hdr;
 	if (sceIoPread(fd, &hdr, sizeof(hdr), off) != (int)sizeof(hdr))
@@ -489,10 +628,16 @@ static int tex_async_worker_main(SceSize args, void *argp) {
 		sceKernelWaitSema(async_sema, 1, NULL);
 		__atomic_store_n(&async_sema_pending, 0u, __ATOMIC_SEQ_CST);
 		for (;;) {
+			while (tex_wb_has_pending())
+				tex_wb_drain_one_worker();
+			tex_wb_flush_index_worker();
 			uint32_t tail = __atomic_load_n(&async_req_tail, __ATOMIC_RELAXED);
 			uint32_t head = __atomic_load_n(&async_req_head, __ATOMIC_ACQUIRE);
-			if (tail == head)
-				break;
+			if (tail == head) {
+				if (!tex_wb_has_pending())
+					break;
+				continue;
+			}
 			tex_async_req req = async_req_q[tail & (ASYNC_Q_CAP - 1u)];
 			__atomic_store_n(&async_req_tail, tail + 1u, __ATOMIC_RELEASE);
 
@@ -512,6 +657,14 @@ static int tex_async_worker_main(SceSize args, void *argp) {
 			}
 
 			uint32_t orig_size = (uint32_t)(req.where & 0xFFFFFFu);
+			if (!tex->is_ui_tex && async_alloc_backoff_until && vgl_framecount < async_alloc_backoff_until &&
+				orig_size >= async_alloc_backoff_min_size) {
+				if (__atomic_load_n(&tex->async_gen, __ATOMIC_ACQUIRE) == req.gen) {
+					tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+					__atomic_store_n(&tex->async_state, 1u, __ATOMIC_RELEASE);
+				}
+				continue;
+			}
 			/* Wait if ready queue is full */
 			while (__atomic_load_n(&async_ready_head, __ATOMIC_RELAXED) -
 				   __atomic_load_n(&async_ready_tail, __ATOMIC_ACQUIRE) >= ASYNC_READY_CAP) {
@@ -583,9 +736,13 @@ static void tex_async_ensure_worker(void) {
 void vgl_tex_async_request(texture *tex) {
 	if (tex->async_state != 1)
 		return;
-	if (async_alloc_backoff_until && vgl_framecount < async_alloc_backoff_until)
-		return;
-	uint32_t cooldown = 240u + ((uint32_t)(tex - texture_slots) & 63u);
+	if (!tex->is_ui_tex) {
+		uint32_t orig_size = (uint32_t)(tex->hash & 0xFFFFFFu);
+		if (async_alloc_backoff_until && vgl_framecount < async_alloc_backoff_until &&
+			orig_size >= async_alloc_backoff_min_size)
+			return;
+	}
+	uint32_t cooldown = tex->is_ui_tex ? 15u : (240u + ((uint32_t)(tex - texture_slots) & 63u));
 	if (tex->upload_frame && vgl_framecount >= tex->upload_frame && vgl_framecount - tex->upload_frame < cooldown)
 		return;
 	async_req_lock();
@@ -634,9 +791,16 @@ void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, texture *tex) {
 }
 
 static void vgl_tex_async_commit(void) {
+	static uint32_t last_commit_frame = UINT32_MAX;
+	if (last_commit_frame == vgl_framecount)
+		return;
+	last_commit_frame = vgl_framecount;
 	uint32_t committed_bytes = 0;
 	uint32_t committed_count = 0;
-	while (committed_count < 4u && committed_bytes < (768u << 10)) {
+	uint32_t frame_commit_start = sceKernelGetProcessTimeLow();
+	while (committed_count < 2u && committed_bytes < (512u << 10)) {
+		if (committed_count >= 1u && (sceKernelGetProcessTimeLow() - frame_commit_start) >= 3000u)
+			break;
 		uint32_t tail = __atomic_load_n(&async_ready_tail, __ATOMIC_RELAXED);
 		uint32_t head = __atomic_load_n(&async_ready_head, __ATOMIC_ACQUIRE);
 		if (tail == head)
@@ -649,31 +813,43 @@ static void vgl_tex_async_commit(void) {
 			free(item.buf);
 			continue;
 		}
+		if (!tex->is_ui_tex && async_alloc_backoff_until && vgl_framecount < async_alloc_backoff_until &&
+			item.size >= async_alloc_backoff_min_size) {
+			free(item.buf);
+			tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+			tex->async_state = 1;
+			continue;
+		}
 		uint32_t start = sceKernelGetProcessTimeLow();
-		void *data = gpu_alloc_mapped_aligned_for_async_tex(MEM_ALIGNMENT, item.size);
+		void *data = gpu_alloc_mapped_aligned_for_async_tex(MEM_ALIGNMENT, item.size, tex->is_ui_tex ? GL_TRUE : GL_FALSE);
 		if (!data) {
 			uint32_t failed_size = item.size;
 			free(item.buf);
 			tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
 			tex->async_state = 1; /* Retry on a later frame */
 			vgl_tex_cache_failures++;
-			async_alloc_backoff_until = vgl_framecount + 180u;
-			/* Drain already-read items of >= failed_size so subsequent swaps don't repeat failed heap walks. */
-			for (;;) {
-				uint32_t t2 = __atomic_load_n(&async_ready_tail, __ATOMIC_RELAXED);
-				uint32_t h2 = __atomic_load_n(&async_ready_head, __ATOMIC_ACQUIRE);
-				if (t2 == h2)
-					break;
-				tex_async_ready *peek = &async_ready_q[t2 & (ASYNC_READY_CAP - 1u)];
-				if (peek->size < failed_size)
-					break;
-				tex_async_ready drop = *peek;
-				__atomic_store_n(&async_ready_tail, t2 + 1u, __ATOMIC_RELEASE);
-				free(drop.buf);
-				texture *dtex = &texture_slots[drop.tex_idx];
-				if (__atomic_load_n(&dtex->async_gen, __ATOMIC_ACQUIRE) == drop.gen && dtex->async_state == 2) {
-					dtex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
-					dtex->async_state = 1;
+			vgl_tex_cache_restore_ms += (sceKernelGetProcessTimeLow() - start) / 1000u;
+			if (!tex->is_ui_tex) {
+				async_alloc_backoff_until = vgl_framecount + 180u;
+				if (!async_alloc_backoff_min_size || failed_size < async_alloc_backoff_min_size)
+					async_alloc_backoff_min_size = failed_size;
+				/* Drain already-read non-UI items of >= failed_size so subsequent swaps don't repeat failed heap walks. */
+				for (;;) {
+					uint32_t t2 = __atomic_load_n(&async_ready_tail, __ATOMIC_RELAXED);
+					uint32_t h2 = __atomic_load_n(&async_ready_head, __ATOMIC_ACQUIRE);
+					if (t2 == h2)
+						break;
+					tex_async_ready *peek = &async_ready_q[t2 & (ASYNC_READY_CAP - 1u)];
+					texture *dtex = &texture_slots[peek->tex_idx];
+					if (peek->size < failed_size || dtex->is_ui_tex)
+						break;
+					tex_async_ready drop = *peek;
+					__atomic_store_n(&async_ready_tail, t2 + 1u, __ATOMIC_RELEASE);
+					free(drop.buf);
+					if (__atomic_load_n(&dtex->async_gen, __ATOMIC_ACQUIRE) == drop.gen && dtex->async_state == 2) {
+						dtex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
+						dtex->async_state = 1;
+					}
 				}
 			}
 			break;
@@ -775,10 +951,96 @@ static GLboolean tex_cache_open(void) {
 	return GL_TRUE;
 }
 
+#define TEX_IDX_BATCH 32u
+static tex_cache_record tex_idx_buf[TEX_IDX_BATCH];
+static uint32_t tex_idx_buf_n = 0;
+static uint32_t tex_idx_last_flush_frame = 0;
+static GLboolean tex_cache_idle = GL_FALSE;
+static void tex_async_ensure_worker(void);
+
+static void tex_cache_flush_index_locked(void) {
+	if (!tex_idx_buf_n || tex_cache_index < 0)
+		return;
+	uint32_t bytes = tex_idx_buf_n * (uint32_t)sizeof(tex_cache_record);
+	if (sceIoPwrite(tex_cache_index, tex_idx_buf, bytes, (SceOff)tex_cache_index_size) == (int)bytes)
+		tex_cache_index_size += bytes;
+	tex_idx_buf_n = 0;
+	tex_idx_last_flush_frame = vgl_framecount;
+}
+
+static void tex_cache_flush_index(void) {
+	tex_io_lock();
+	tex_cache_flush_index_locked();
+	tex_io_unlock();
+}
+
+static void tex_wb_flush_index_worker(void) {
+	if (tex_idx_buf_n > 0) {
+		tex_io_lock();
+		tex_cache_flush_index_locked();
+		tex_io_unlock();
+	}
+}
+
+static void tex_cache_append_index_locked(tex_cache_record rec) {
+	tex_idx_buf[tex_idx_buf_n++] = rec;
+	if (tex_idx_buf_n >= TEX_IDX_BATCH)
+		tex_cache_flush_index_locked();
+}
+
 // Stores a block unless one with this content is stored already; where it is, or 0
 static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compress) {
 	if (size > TEX_CACHE_MAX_SIZE || !tex_cache_open())
 		return 0;
+	if (!tex_cache_idle) {
+		uint32_t total = (uint32_t)sizeof(tex_pack_hdr) + size;
+		uint8_t *raw_buf = (uint8_t *)malloc(total);
+		if (raw_buf) {
+			vgl_fast_memcpy(raw_buf + sizeof(tex_pack_hdr), data, size);
+			uint64_t hash = XXH3_64bits(raw_buf + sizeof(tex_pack_hdr), size);
+			tex_cache_record *r = tex_cache_find(hash, size, GL_TRUE);
+			if (!r) {
+				free(raw_buf);
+				return 0;
+			}
+			if (r->where) {
+				free(raw_buf);
+				return r->where;
+			}
+			if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + total > TEX_CACHE_PACK_LIMIT) {
+				free(raw_buf);
+				return 0;
+			}
+			tex_pack_hdr hdr = {TEX_PACK_MAGIC_RAW, size};
+			vgl_fast_memcpy(raw_buf, &hdr, sizeof(hdr));
+			uint64_t off = tex_cache_pack_size;
+			tex_cache_record record = {hash, (off << 24) | size};
+			*r = record;
+			tex_cache_table_used++;
+			tex_cache_pack_size += (uint64_t)((total + 15u) & ~15u);
+			vgl_tex_cache_writes++;
+			tex_async_ensure_worker();
+			tex_wb_lock();
+			if (async_thread >= 0 && (tex_wb_head - tex_wb_tail) < TEX_WB_CAP && (tex_wb_bytes + total) <= TEX_WB_MAX_BYTES) {
+				uint32_t h = tex_wb_head;
+				tex_wb_q[h & (TEX_WB_CAP - 1u)] = (tex_wb_entry){off, total, raw_buf, record};
+				tex_wb_bytes += total;
+				__atomic_store_n(&tex_wb_head, h + 1u, __ATOMIC_RELEASE);
+				tex_wb_unlock();
+				if (async_sema >= 0 && __atomic_exchange_n(&async_sema_pending, 1u, __ATOMIC_SEQ_CST) == 0u)
+					sceKernelSignalSema(async_sema, 1);
+				return record.where;
+			}
+			tex_wb_unlock();
+			tex_io_lock();
+			int ok = (sceIoPwrite(tex_cache_pack, raw_buf, total, (SceOff)off) == (int)total);
+			if (ok)
+				tex_cache_append_index_locked(record);
+			tex_io_unlock();
+			free(raw_buf);
+			return ok ? record.where : 0;
+		}
+	}
 	uint64_t hash = XXH3_64bits(data, size);
 	tex_cache_record *r = tex_cache_find(hash, size, GL_TRUE);
 	if (!r)
@@ -788,38 +1050,57 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 	if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size + sizeof(tex_pack_hdr) > TEX_CACHE_PACK_LIMIT)
 		return 0;
 	tex_pack_hdr hdr = {TEX_PACK_MAGIC_RAW, size};
+	uint8_t *staged = NULL;
 	const void *payload_ptr = data;
-	uint8_t *lz4_buf = NULL;
 	if (compress && size >= 16384u && size <= (1u << 20)) {
 		uint32_t max_out = size - 64u;
 		uint8_t *src_cached = (uint8_t *)malloc(size);
-		lz4_buf = (uint8_t *)malloc(max_out);
+		uint8_t *lz4_buf = (uint8_t *)malloc(sizeof(hdr) + max_out);
 		if (src_cached && lz4_buf) {
 			vgl_fast_memcpy(src_cached, data, size);
-			uint32_t csize = vgl_lz4_compress(src_cached, size, lz4_buf, max_out);
+			uint32_t csize = vgl_lz4_compress(src_cached, size, lz4_buf + sizeof(hdr), max_out);
 			if (csize > 0 && csize + sizeof(tex_pack_hdr) < size) {
 				hdr.magic = TEX_PACK_MAGIC_LZ4;
 				hdr.payload = csize;
-				payload_ptr = lz4_buf;
+				staged = lz4_buf;
+			} else {
+				free(lz4_buf);
 			}
+		} else {
+			free(lz4_buf);
 		}
 		free(src_cached);
 	}
+	if (!staged) {
+		uint8_t *raw_buf = (uint8_t *)malloc(sizeof(hdr) + size);
+		if (raw_buf) {
+			vgl_fast_memcpy(raw_buf + sizeof(hdr), data, size);
+			staged = raw_buf;
+		}
+	}
 	SceOff off = (SceOff)tex_cache_pack_size;
-	if (sceIoPwrite(tex_cache_pack, &hdr, sizeof(hdr), off) != (int)sizeof(hdr) ||
-		sceIoPwrite(tex_cache_pack, payload_ptr, hdr.payload, off + (SceOff)sizeof(hdr)) != (int)hdr.payload) {
-		free(lz4_buf);
+	int ok = 0;
+	tex_io_lock();
+	if (staged) {
+		vgl_fast_memcpy(staged, &hdr, sizeof(hdr));
+		uint32_t total = (uint32_t)sizeof(hdr) + hdr.payload;
+		ok = (sceIoPwrite(tex_cache_pack, staged, total, off) == (int)total);
+		free(staged);
+	} else {
+		ok = (sceIoPwrite(tex_cache_pack, &hdr, sizeof(hdr), off) == (int)sizeof(hdr) &&
+			sceIoPwrite(tex_cache_pack, payload_ptr, hdr.payload, off + (SceOff)sizeof(hdr)) == (int)hdr.payload);
+	}
+	if (!ok) {
+		tex_io_unlock();
 		return 0;
 	}
-	free(lz4_buf);
 	tex_cache_record record = {hash, tex_cache_pack_size << 24 | size};
-	if (sceIoPwrite(tex_cache_index, &record, sizeof(record), (SceOff)tex_cache_index_size) != (int)sizeof(record))
-		return 0;
 	*r = record;
-	tex_cache_index_size += sizeof(record);
 	tex_cache_table_used++;
 	tex_cache_pack_size += (uint64_t)((sizeof(hdr) + hdr.payload + 15u) & ~15u);
 	vgl_tex_cache_writes++;
+	tex_cache_append_index_locked(record);
+	tex_io_unlock();
 	return record.where;
 }
 
@@ -831,11 +1112,12 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 // so far has completed, so any texture may go whenever it was drawn last.
 // write_cb is only the upload's format conversion: it says nothing about the memory
 #define TEX_CACHE_PASSES 5
-static GLboolean tex_cache_idle = GL_FALSE;
 static GLboolean tex_cache_eligible(texture *tex, int pass) {
 	if (tex == &texture_slots[0])
 		return GL_FALSE;
 	if (!tex->data || tex->status != TEX_VALID || tex->ref_counter || tex->palette_data || tex->faces_counter || tex->dirty)
+		return GL_FALSE;
+	if (pass < 4 && tex->is_ui_tex)
 		return GL_FALSE;
 	if (pass == 4) {
 		if (!tex_cache_idle || tex->last_frame >= OBJ_CACHED)
@@ -876,7 +1158,7 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 		vgl_tex_cache_failures++;
 		return 0;
 	}
-	vgl_tex_cache_unlink(tex);
+	tex_cache_unlink_keep_backoff(tex);
 	uint32_t proxy_tmp[16 * 16];
 	uint32_t proxy_dim = 0;
 	SceGxmTextureFormat proxy_fmt = 0;
@@ -917,12 +1199,14 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 	uint32_t freed = 0;
 	uint32_t start = sceKernelGetProcessTimeLow();
 	for (int pass = 0; pass < TEX_CACHE_PASSES && freed < bytes; pass++) {
-		texture *tex = vgl_uncached_tex_head;
-		while (tex && freed < bytes) {
-			texture *next = tex->next;
-			if (tex_cache_eligible(tex, pass))
-				freed += tex_cache_evict_one(tex);
-			tex = next;
+		for (int stored_only = 1; stored_only >= 0 && freed < bytes; stored_only--) {
+			texture *tex = vgl_uncached_tex_head;
+			while (tex && freed < bytes) {
+				texture *next = tex->next;
+				if ((!stored_only || tex->stored) && tex_cache_eligible(tex, pass))
+					freed += tex_cache_evict_one(tex);
+				tex = next;
+			}
 		}
 	}
 	if (freed)
@@ -945,10 +1229,27 @@ uint32_t vgl_tex_cache_evict(uint32_t bytes) {
 	return freed;
 }
 
+static uint32_t vgl_tex_cache_evict_stored_only(uint32_t bytes) {
+	uint32_t freed = 0;
+	uint32_t start = sceKernelGetProcessTimeLow();
+	for (int pass = 0; pass < TEX_CACHE_PASSES && freed < bytes; pass++) {
+		texture *tex = vgl_uncached_tex_head;
+		while (tex && freed < bytes) {
+			texture *next = tex->next;
+			if (tex->stored && tex_cache_eligible(tex, pass))
+				freed += tex_cache_evict_one(tex);
+			tex = next;
+		}
+	}
+	if (freed)
+		vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
+	return freed;
+}
+
 uint32_t vgl_tex_cache_evict_grown(void) {
 	uint32_t freed = 0;
 	uint32_t start = sceKernelGetProcessTimeLow();
-	int first_pass = tex_cache_idle ? 4 : 0;
+	int first_pass = 0;
 	for (int pass = first_pass; pass < TEX_CACHE_PASSES; pass++) {
 		texture *tex = vgl_uncached_tex_head;
 		while (tex) {
@@ -970,15 +1271,19 @@ void vgl_finish_for_tex_cache(void);
 void vgl_gc_drain_after_finish(void);
 void vgl_tex_cache_idle_begin(void) {
 	vgl_finish_for_tex_cache();
-#ifdef HAVE_INDEX_REORDER
+#if defined(HAVE_INDEX_REORDER) || defined(HAVE_CLUSTER_CULL)
 	vgl_index_opt_flush();
 #endif
 	vgl_gc_drain_after_finish();
 	tex_cache_idle = GL_TRUE;
 	async_alloc_backoff_until = 0;
+	async_alloc_backoff_min_size = 0;
+	tex_win_fail_frame = UINT32_MAX;
+	tex_win_fail_min_size = 0;
 }
 void vgl_tex_cache_idle_end(void) {
 	tex_cache_idle = GL_FALSE;
+	tex_cache_flush_index();
 }
 
 // Room for one contiguous allocation of the application in a pool (vgl_mem_walk): the window
@@ -1010,30 +1315,44 @@ static texture *tex_cache_at(uintptr_t base) {
 }
 #define TEX_CACHE_RUN_BLOCKS 4096
 typedef struct {
-	uint32_t need, min_cost, best_cost, run_len, run_cost;
+	uint32_t need, min_cost, best_evict, run_len, run_evict;
+	uint64_t best_cost, run_cost;
 	uintptr_t best_lo, best_hi;
 	int head, count; // ring of the current window's blocks
 	uintptr_t base[TEX_CACHE_RUN_BLOCKS];
-	uint32_t size[TEX_CACHE_RUN_BLOCKS], cost[TEX_CACHE_RUN_BLOCKS];
+	uint32_t size[TEX_CACHE_RUN_BLOCKS], evict[TEX_CACHE_RUN_BLOCKS];
+	uint64_t cost[TEX_CACHE_RUN_BLOCKS];
 } tex_cache_window;
 static tex_cache_window tex_cache_win;
 static void tex_cache_window_reset(void *ctx) {
 	tex_cache_window *w = (tex_cache_window *)ctx;
 	w->head = w->count = 0;
-	w->run_len = w->run_cost = 0;
+	w->run_len = w->run_evict = 0;
+	w->run_cost = 0;
 }
 static void tex_cache_window_block(void *ctx, uintptr_t base, uint32_t size, GLboolean used) {
 	tex_cache_window *w = (tex_cache_window *)ctx;
-	uint32_t cost = 0;
+	uint32_t evict = 0;
+	uint64_t cost = 0;
 	if (used) {
-		if (!tex_cache_at(base)) {
+		texture *tex = tex_cache_at(base);
+		if (!tex) {
 			tex_cache_window_reset(w);
 			return;
 		}
-		cost = size;
+		evict = size;
+		/* Never prefer recently-drawn on-screen textures (e.g. held weapon) over cold textures,
+		 * even when tex->stored == GL_TRUE (prevents evict -> 16x16 gray proxy -> restore blinking). */
+		if (tex->last_frame < OBJ_CACHED && (vgl_framecount - tex->last_frame) <= 30u)
+			cost = (uint64_t)size * 64ull;
+		else if (tex->last_frame < OBJ_CACHED && (vgl_framecount - tex->last_frame) <= 120u)
+			cost = (uint64_t)size * 16ull;
+		else
+			cost = tex->stored ? (uint64_t)size : ((uint64_t)size * 8ull);
 	}
 	if (w->count == TEX_CACHE_RUN_BLOCKS) { // Too many blocks: drop the oldest
 		w->run_len -= w->size[w->head];
+		w->run_evict -= w->evict[w->head];
 		w->run_cost -= w->cost[w->head];
 		w->head = (w->head + 1) % TEX_CACHE_RUN_BLOCKS;
 		w->count--;
@@ -1041,35 +1360,55 @@ static void tex_cache_window_block(void *ctx, uintptr_t base, uint32_t size, GLb
 	int i = (w->head + w->count) % TEX_CACHE_RUN_BLOCKS;
 	w->base[i] = base;
 	w->size[i] = size;
+	w->evict[i] = evict;
 	w->cost[i] = cost;
 	w->count++;
 	w->run_len += size;
+	w->run_evict += evict;
 	w->run_cost += cost;
 	// Shortest window ending here that is still large enough
 	while (w->count > 1 && w->run_len - w->size[w->head] >= w->need &&
-	       (!w->min_cost || w->run_cost - w->cost[w->head] >= w->min_cost)) {
+	       (!w->min_cost || w->run_evict - w->evict[w->head] >= w->min_cost)) {
 		w->run_len -= w->size[w->head];
+		w->run_evict -= w->evict[w->head];
 		w->run_cost -= w->cost[w->head];
 		w->head = (w->head + 1) % TEX_CACHE_RUN_BLOCKS;
 		w->count--;
 	}
-	if (w->run_len >= w->need && w->run_cost >= w->min_cost && w->run_cost < w->best_cost) {
+	if (w->run_len >= w->need && w->run_evict >= w->min_cost && w->run_cost < w->best_cost) {
 		w->best_cost = w->run_cost;
+		w->best_evict = w->run_evict;
 		w->best_lo = w->base[w->head];
 		w->best_hi = base + size;
 	}
 }
-static uint32_t vgl_tex_cache_make_room_min_cost(vglMemType type, uint32_t size, uint32_t min_cost, GLboolean dry_run) {
+static uint32_t vgl_tex_cache_make_room_opts(vglMemType type, uint32_t size, uint32_t min_cost, GLboolean dry_run, GLboolean stored_only) {
 	if (!tex_cache_idle && vgl_framecount == tex_cache_empty_frame && tex_cache_upload_seq == tex_cache_empty_seq)
+		return UINT32_MAX;
+	if (!vgl_mem_get_total_space(type))
 		return UINT32_MAX;
 	tex_cache_addr_count = 0;
 	for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
+		if (stored_only && !tex->stored)
+			continue;
 		if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_mem_block_usable(tex->data) < TEX_CACHE_MIN_SIZE)
 			continue;
-		if (!tex_cache_eligible(tex, 0) && !tex_cache_eligible(tex, 3) && !tex_cache_eligible(tex, 4))
+		if (!tex_cache_eligible(tex, 0) && !tex_cache_eligible(tex, 3))
 			continue;
 		tex_cache_addrs[tex_cache_addr_count].base = (uintptr_t)tex->data - 4; // custom heap block header
 		tex_cache_addrs[tex_cache_addr_count++].tex = tex;
+	}
+	if (!tex_cache_addr_count && tex_cache_idle) {
+		for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
+			if (stored_only && !tex->stored)
+				continue;
+			if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_mem_block_usable(tex->data) < TEX_CACHE_MIN_SIZE)
+				continue;
+			if (!tex_cache_eligible(tex, 4))
+				continue;
+			tex_cache_addrs[tex_cache_addr_count].base = (uintptr_t)tex->data - 4; // custom heap block header
+			tex_cache_addrs[tex_cache_addr_count++].tex = tex;
+		}
 	}
 	if (!tex_cache_addr_count)
 		return UINT32_MAX;
@@ -1077,11 +1416,30 @@ static uint32_t vgl_tex_cache_make_room_min_cost(vglMemType type, uint32_t size,
 	tex_cache_window *w = &tex_cache_win;
 	w->need = size + 4096 + 16; // alignment and the block's header and footer
 	w->min_cost = min_cost;
-	w->best_cost = UINT32_MAX;
+	w->best_cost = UINT64_MAX;
+	w->best_evict = UINT32_MAX;
 	tex_cache_window_reset(w);
 	vgl_mem_walk(type, tex_cache_window_block, tex_cache_window_reset, w);
-	if (w->best_cost == UINT32_MAX || dry_run || !w->best_cost)
-		return w->best_cost;
+	if (w->best_cost == UINT64_MAX && tex_cache_idle) {
+		uint32_t cold_count = tex_cache_addr_count;
+		for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
+			if (stored_only && !tex->stored)
+				continue;
+			if (vgl_mem_get_type_by_addr(tex->data) != type || vgl_mem_block_usable(tex->data) < TEX_CACHE_MIN_SIZE)
+				continue;
+			if (tex_cache_eligible(tex, 0) || tex_cache_eligible(tex, 3) || !tex_cache_eligible(tex, 4))
+				continue;
+			tex_cache_addrs[tex_cache_addr_count].base = (uintptr_t)tex->data - 4;
+			tex_cache_addrs[tex_cache_addr_count++].tex = tex;
+		}
+		if (tex_cache_addr_count > cold_count) {
+			qsort(tex_cache_addrs, tex_cache_addr_count, sizeof(tex_cache_addr), tex_cache_addr_cmp);
+			tex_cache_window_reset(w);
+			vgl_mem_walk(type, tex_cache_window_block, tex_cache_window_reset, w);
+		}
+	}
+	if (w->best_cost == UINT64_MAX || dry_run || !w->best_evict)
+		return w->best_evict;
 	uint32_t freed = 0, start = sceKernelGetProcessTimeLow();
 	for (int i = 0; i < tex_cache_addr_count; i++)
 		if (tex_cache_addrs[i].base >= w->best_lo && tex_cache_addrs[i].base < w->best_hi)
@@ -1089,6 +1447,9 @@ static uint32_t vgl_tex_cache_make_room_min_cost(vglMemType type, uint32_t size,
 	vgl_tex_cache_evict_ms += (sceKernelGetProcessTimeLow() - start) / 1000;
 	vgl_tex_cache_windows++;
 	return freed;
+}
+static uint32_t vgl_tex_cache_make_room_min_cost(vglMemType type, uint32_t size, uint32_t min_cost, GLboolean dry_run) {
+	return vgl_tex_cache_make_room_opts(type, size, min_cost, dry_run, GL_FALSE);
 }
 uint32_t vgl_tex_cache_make_room(vglMemType type, uint32_t size, GLboolean dry_run) {
 	return vgl_tex_cache_make_room_min_cost(type, size, 0, dry_run);
@@ -1112,12 +1473,13 @@ uint32_t vgl_tex_dump(char *out, uint32_t room) {
 	uint32_t used = 0;
 	for (int i = 0; i < TEXTURES_NUM && room - used > 96; i++) {
 		texture *tex = &texture_slots[i];
-		if (tex->async_state || tex->last_frame == OBJ_CACHED || !tex->data || !vgl_mem_block_usable(tex->data))
+		if (!tex->data || !vgl_mem_block_usable(tex->data))
 			continue;
-		int n = sceClibSnprintf(out + used, room - used, "T %08X %u %08X %u %u %u %u\n", (unsigned)((uintptr_t)tex->data - 4),
+		int n = sceClibSnprintf(out + used, room - used, "T %08X %u %08X %u %u %u %u %d %u\n", (unsigned)((uintptr_t)tex->data - 4),
 			(unsigned)vgl_mem_block_usable(tex->data), (unsigned)vglGetTexFormat(&tex->gxm_tex),
 			(unsigned)sceGxmTextureGetWidth(&tex->gxm_tex), (unsigned)sceGxmTextureGetHeight(&tex->gxm_tex),
-			(unsigned)tex->last_frame, (unsigned)(tex == vgl_uncached_tex_head || tex->prev != NULL));
+			(unsigned)tex->last_frame, (unsigned)(tex == vgl_uncached_tex_head || tex->prev != NULL),
+			i, (unsigned)tex->is_ui_tex);
 		if (n <= 0)
 			break;
 		used += (uint32_t)n;
@@ -1155,9 +1517,11 @@ uint32_t vgl_tex_cache_inventory(uint32_t *out, uint32_t words) {
 uint32_t vgl_tex_cache_census_now[12];
 void vgl_tex_cache_service(void) {
 	vgl_tex_async_commit();
-	static uint32_t calls;
-	if (++calls % 300 == 0)
+	static uint32_t last_census_frame = UINT32_MAX;
+	if (last_census_frame == UINT32_MAX || vgl_framecount - last_census_frame >= 300u) {
+		last_census_frame = vgl_framecount;
 		vgl_tex_cache_census(vgl_tex_cache_census_now);
+	}
 	uint32_t bytes = vgl_tex_cache_request;
 	if (bytes) {
 		vgl_tex_cache_evict(bytes);
@@ -1206,12 +1570,27 @@ void vgl_tex_cache_census(uint32_t out[12]) {
 }
 
 GLboolean vgl_tex_cache_restore(texture *tex) {
+	if (!tex->async_state && tex->last_frame == OBJ_CACHED) {
+		uint32_t chk_size = (uint32_t)(tex->hash & 0xFFFFFFu);
+		if (tex->upload_frame && vgl_framecount >= tex->upload_frame && vgl_framecount - tex->upload_frame < 120u)
+			return GL_FALSE;
+		if (!tex->is_ui_tex && async_alloc_backoff_until && vgl_framecount < async_alloc_backoff_until &&
+			chk_size >= async_alloc_backoff_min_size)
+			return GL_FALSE;
+	}
 	vgl_tex_async_cancel(tex);
 	uint32_t size = (uint32_t)(tex->hash & 0xFFFFFF);
 	uint32_t start = sceKernelGetProcessTimeLow();
 	void *data = tex_cache_pack >= 0 ? gpu_alloc_mapped_aligned_for_evictable_tex(MEM_ALIGNMENT, size) : NULL;
 	if (!data) {
+		tex->upload_frame = vgl_framecount ? vgl_framecount : 1u;
 		vgl_tex_cache_failures++;
+		vgl_tex_cache_restore_ms += (sceKernelGetProcessTimeLow() - start) / 1000u;
+		if (!tex->is_ui_tex) {
+			async_alloc_backoff_until = vgl_framecount + 180u;
+			if (!async_alloc_backoff_min_size || size < async_alloc_backoff_min_size)
+				async_alloc_backoff_min_size = size;
+		}
 		return GL_FALSE;
 	}
 	if (!tex_cache_read_fd(tex_cache_pack, tex->hash, (uint8_t *)data, size, GL_TRUE, NULL, 0)) {
@@ -1384,19 +1763,42 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 	if (res) {
 		return res;
 	}
-	if (vgl_is_scene_open()) {
-		res = vgl_extra_mem_alloc(alignment, size);
-		if (res) {
-			return res;
-		}
-	}
 	res = gpu_alloc_mapped_aligned_after_gc(alignment, size, GL_FALSE);
 	if (res) {
 		return res;
 	}
 #ifdef HAVE_TEX_CACHE
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
+#endif
+#ifdef HAVE_CUSTOM_HEAP
+	{
+		static const vglMemType cpu_win_types[4] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT};
+		for (int pass_s = 1; pass_s >= 0; pass_s--) {
+			for (int w = 0; w < 4; w++) {
+				if (vgl_tex_cache_make_room_opts(cpu_win_types[w], size, 0, GL_FALSE, pass_s ? GL_TRUE : GL_FALSE) != UINT32_MAX) {
+					res = vgl_memalign(alignment, size, cpu_win_types[w]);
+					if (res)
+						return res;
+				}
+			}
+		}
+	}
+#endif
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (vgl_mem_grow(size + alignment)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
+#endif
+#ifndef HAVE_CUSTOM_HEAP
 	// Full: textures nobody draws go to storage before more memory is taken from the
-	// system or the newlib heap (a little more each round: freed bytes may be scattered)
+	// system or the newlib heap (a little more each round: freed bytes may be scattered).
 	for (int round = 0; round < 4; round++) {
 		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
 			break;
@@ -1405,21 +1807,9 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 			return res;
 		}
 	}
-#ifdef HAVE_CUSTOM_HEAP
-	{
-		static const vglMemType cpu_win_types[3] = {VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT};
-		for (int w = 0; w < 3; w++) {
-			uint32_t cost = vgl_tex_cache_make_room(cpu_win_types[w], size, GL_TRUE);
-			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(cpu_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
-				res = vgl_memalign(alignment, size, cpu_win_types[w]);
-				if (res)
-					return res;
-			}
-		}
-	}
 #endif
 #endif
-#ifdef HAVE_INDEX_REORDER
+#if defined(HAVE_INDEX_REORDER) || defined(HAVE_CLUSTER_CULL)
 	if (!vgl_is_scene_open() && vgl_index_opt_has_entries()) {
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
@@ -1439,7 +1829,7 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 		return res;
 	}
 	
-#ifdef HAVE_TEX_CACHE
+#if defined(HAVE_TEX_CACHE) && !defined(HAVE_CUSTOM_HEAP)
 	if (vgl_tex_cache_evict(size + alignment) >= size) {
 		return gpu_alloc_mapped_aligned_for_cpu(alignment, size);
 	}
@@ -1481,8 +1871,37 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 		return res;
 	}
 #ifdef HAVE_TEX_CACHE
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
+#endif
+#ifdef HAVE_CUSTOM_HEAP
+	{
+		static const vglMemType gpu_win_types[4] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT};
+		for (int pass_s = 1; pass_s >= 0; pass_s--) {
+			for (int w = 0; w < 4; w++) {
+				if (vgl_tex_cache_make_room_opts(gpu_win_types[w], size, 0, GL_FALSE, pass_s ? GL_TRUE : GL_FALSE) != UINT32_MAX) {
+					res = vgl_memalign(alignment, size, gpu_win_types[w]);
+					if (res)
+						return res;
+				}
+			}
+		}
+	}
+#endif
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (vgl_mem_grow(size + alignment)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
+#endif
+#ifndef HAVE_CUSTOM_HEAP
 	// Full: textures nobody draws go to storage before more memory is taken from the
-	// system or the newlib heap (a little more each round: freed bytes may be scattered)
+	// system or the newlib heap (a little more each round: freed bytes may be scattered).
 	for (int round = 0; round < 4; round++) {
 		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
 			break;
@@ -1491,21 +1910,9 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 			return res;
 		}
 	}
-#ifdef HAVE_CUSTOM_HEAP
-	{
-		static const vglMemType gpu_win_types[3] = {VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT};
-		for (int w = 0; w < 3; w++) {
-			uint32_t cost = vgl_tex_cache_make_room(gpu_win_types[w], size, GL_TRUE);
-			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room(gpu_win_types[w], size, GL_FALSE) != UINT32_MAX)) {
-				res = vgl_memalign(alignment, size, gpu_win_types[w]);
-				if (res)
-					return res;
-			}
-		}
-	}
 #endif
 #endif
-#ifdef HAVE_INDEX_REORDER
+#if defined(HAVE_INDEX_REORDER) || defined(HAVE_CLUSTER_CULL)
 	if (!vgl_is_scene_open() && vgl_index_opt_has_entries()) {
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
@@ -1525,7 +1932,7 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 		return res;
 	}
 	
-#ifdef HAVE_TEX_CACHE
+#if defined(HAVE_TEX_CACHE) && !defined(HAVE_CUSTOM_HEAP)
 	if (vgl_tex_cache_evict(size + alignment) >= size) {
 		return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
 	}
@@ -1553,29 +1960,41 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	return res;
 }
 
-static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size) {
+static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size, GLboolean is_ui_tex) {
 #if defined(HAVE_TEX_CACHE) && defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	void *res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
 	if (res)
 		return res;
 #ifdef HAVE_GC_BEFORE_EXTRA_MEM
-	/* Never call sceGxmFinish inside vglSwapBuffers; normal swap GC drains pending frees every frame. */
-	for (int round = 0; round < 4; round++) {
-		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
-			break;
-		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 		if (res)
 			return res;
 	}
-	/* Scattered holes: evict the cheapest contiguous window in GPU pools. */
-	static const vglMemType win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
-	for (int w = 0; w < 3; w++) {
-		uint32_t min_cost = tex_win_min_cost(win_types[w], size);
-		uint32_t cost = vgl_tex_cache_make_room_min_cost(win_types[w], size, min_cost, GL_TRUE);
-		if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX)) {
-			res = vgl_memalign(alignment, size, win_types[w]);
-			if (res)
-				return res;
+	/* Never call sceGxmFinish inside vglSwapBuffers; normal swap GC drains pending frees every frame.
+	 * Try contiguous window eviction FIRST (preferring already-stored zero-I/O textures) so a single
+	 * fragmented restore never triggers 4 blind multi-MiB eviction rounds on the main thread. */
+	if (tex_cache_idle || vgl_framecount != tex_win_fail_frame || tex_cache_upload_seq != tex_win_fail_seq || size < tex_win_fail_min_size) {
+		static const vglMemType win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
+		for (int pass_s = 1; pass_s >= 0; pass_s--) {
+			for (int w = 0; w < 3; w++) {
+				if (win_types[w] == VGL_MEM_VRAM && !is_ui_tex && vgl_mem_get_free_space(VGL_MEM_VRAM) < VGL_TEX_VRAM_CUSHION)
+					continue;
+				if (vgl_tex_cache_make_room_opts(win_types[w], size, 0, GL_FALSE, pass_s ? GL_TRUE : GL_FALSE) != UINT32_MAX) {
+					res = vgl_memalign(alignment, size, win_types[w]);
+					if (res)
+						return res;
+				}
+			}
+		}
+		if (!tex_cache_idle) {
+			if (tex_win_fail_frame != vgl_framecount || tex_win_fail_seq != tex_cache_upload_seq) {
+				tex_win_fail_frame = vgl_framecount;
+				tex_win_fail_seq = tex_cache_upload_seq;
+				tex_win_fail_min_size = (uint32_t)size;
+			} else if (!tex_win_fail_min_size || size < tex_win_fail_min_size) {
+				tex_win_fail_min_size = (uint32_t)size;
+			}
 		}
 	}
 	if (vgl_mem_grow(size + alignment)) {
@@ -1583,9 +2002,15 @@ static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t siz
 		if (res)
 			return res;
 	}
+	if (is_ui_tex && vgl_mem_grow_with_floor(size + alignment, 4u * 1024u * 1024u)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
+		if (res)
+			return res;
+	}
 #endif
 	return NULL;
 #else
+	(void)is_ui_tex;
 	return gpu_alloc_mapped_aligned_for_gpu(alignment, size);
 #endif
 }
@@ -1612,22 +2037,31 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 			}
 		}
 	}
-	for (int round = 0; round < 4; round++) {
-		if (!vgl_tex_cache_evict(size + alignment + (round ? (512 * 1024) << round : 0)))
-			break;
-		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
+	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 		if (res)
 			return res;
 	}
-	{
+	if (tex_cache_idle || vgl_framecount != tex_win_fail_frame || tex_cache_upload_seq != tex_win_fail_seq || size < tex_win_fail_min_size) {
 		static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
-		for (int w = 0; w < 3; w++) {
-			uint32_t min_cost = tex_win_min_cost(tex_win_types[w], size);
-			uint32_t cost = vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_TRUE);
-			if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX)) {
-				res = vgl_memalign(alignment, size, tex_win_types[w]);
-				if (res)
-					return res;
+		for (int pass_s = 1; pass_s >= 0; pass_s--) {
+			for (int w = 0; w < 3; w++) {
+				if (pass_s && tex_win_types[w] == VGL_MEM_VRAM && vgl_mem_get_free_space(VGL_MEM_VRAM) < VGL_TEX_VRAM_CUSHION)
+					continue;
+				if (vgl_tex_cache_make_room_opts(tex_win_types[w], size, 0, GL_FALSE, pass_s ? GL_TRUE : GL_FALSE) != UINT32_MAX) {
+					res = vgl_memalign(alignment, size, tex_win_types[w]);
+					if (res)
+						return res;
+				}
+			}
+		}
+		if (!tex_cache_idle) {
+			if (tex_win_fail_frame != vgl_framecount || tex_win_fail_seq != tex_cache_upload_seq) {
+				tex_win_fail_frame = vgl_framecount;
+				tex_win_fail_seq = tex_cache_upload_seq;
+				tex_win_fail_min_size = (uint32_t)size;
+			} else if (!tex_win_fail_min_size || size < tex_win_fail_min_size) {
+				tex_win_fail_min_size = (uint32_t)size;
 			}
 		}
 	}
@@ -1638,16 +2072,10 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 	}
 	if (!vgl_is_scene_open()) {
 		vgl_tex_cache_idle_begin();
-		(void)vgl_tex_cache_evict(size + alignment + (512 * 1024));
-		res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
-		if (!res) {
-			static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
-			for (int w = 0; w < 3 && !res; w++) {
-				uint32_t min_cost = tex_win_min_cost(tex_win_types[w], size);
-				uint32_t cost = vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_TRUE);
-				if (cost != UINT32_MAX && (!cost || vgl_tex_cache_make_room_min_cost(tex_win_types[w], size, min_cost, GL_FALSE) != UINT32_MAX))
-					res = vgl_memalign(alignment, size, tex_win_types[w]);
-			}
+		static const vglMemType tex_win_types[3] = {VGL_MEM_BUDGET, VGL_MEM_VRAM, VGL_MEM_PHYCONT};
+		for (int w = 0; w < 3 && !res; w++) {
+			if (vgl_tex_cache_make_room_opts(tex_win_types[w], size, 0, GL_FALSE, GL_FALSE) != UINT32_MAX)
+				res = vgl_memalign(alignment, size, tex_win_types[w]);
 		}
 		vgl_tex_cache_idle_end();
 		if (res)
@@ -2094,6 +2522,41 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
 		mark_as_cacheable(tex)
 #endif
 	}
+}
+
+void gpu_alloc_preswizzled_mipchain(uint32_t w, uint32_t h, uint32_t num_mips, SceGxmTextureFormat format, uint32_t total_size, const void *data, texture *tex) {
+	if (tex->status == TEX_VALID)
+		gpu_free_texture_data(tex);
+
+	if (!num_mips)
+		num_mips = 1u;
+
+	const uint32_t aligned_w = nearest_po2(w);
+	const uint32_t aligned_h = nearest_po2(h);
+	const uint32_t expected_size = (uint32_t)gpu_get_compressed_mipchain_size((int)num_mips - 1, aligned_w, aligned_h, format);
+	if (!total_size || total_size != expected_size)
+		return;
+
+	void *texture_data = gpu_alloc_mapped_for_evictable_tex(total_size);
+	if (!texture_data)
+		return;
+
+	if (data)
+		vgl_fast_memcpy(texture_data, data, total_size);
+	else
+		vgl_memset(texture_data, 0, total_size);
+
+	tex->mip_count = (int)num_mips;
+	vglInitSwizzledTexture(&tex->gxm_tex, texture_data, format, w, h, tex->use_mips ? tex->mip_count : 1);
+	tex->palette_data = NULL;
+	tex->status = TEX_VALID;
+	tex->data = texture_data;
+#ifndef TEXTURES_SPEEDHACK
+	tex->last_frame = OBJ_NOT_USED;
+#endif
+#ifdef HAVE_TEX_CACHE
+	mark_as_cacheable(tex)
+#endif
 }
 
 void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {

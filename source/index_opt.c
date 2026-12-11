@@ -25,25 +25,40 @@
  */
 #include "shared.h"
 #include <math.h>
+#include <stdlib.h>
 
-#ifdef HAVE_INDEX_REORDER
+#if defined(HAVE_INDEX_REORDER) || defined(HAVE_CLUSTER_CULL)
+
+#define XXH_INLINE_ALL
+#define XXH_NAMESPACE VITAGL_IO_
+#define XXH_memcpy vgl_fast_memcpy
+#define XXH_memset sceClibMemset
+#include "utils/xxhash_utils.h"
 
 #ifdef INDEX_OPT_DUMP_ON
 #define INDEX_OPT_DUMP "host0:/bioshock-idx.bin"
 #endif
 #define IO_SETS 2048u
 #define IO_WAYS 4u
-#define IO_MIN_INDICES 96
+#ifdef HAVE_INDEX_REORDER
+#define IO_MIN_INDICES 12288
+#define IO_CULL_MIN_INDICES 65536u
 #define IO_FRAME_BUDGET 45000u
 #define IO_BYTES_CAP (8u << 20)
 #define IO_WINDOW 12u
+#else
+#define IO_MIN_INDICES 1500
+#define IO_CULL_MIN_INDICES 1500u
+#endif
 
 typedef struct {
 	const vbo *buf;
 	const void *store;
 	uint32_t offset, count, last_frame;
+#ifdef HAVE_INDEX_REORDER
 	uint32_t orig_misses, misses;
 	uint16_t *opt; // NULL: kept the original order
+#endif
 #ifdef HAVE_CLUSTER_CULL
 	struct io_cluster *clusters; // over the order the draw uses (opt, else the original)
 	uint32_t nclusters;
@@ -55,8 +70,13 @@ typedef struct {
 
 static io_entry io_table[IO_SETS][IO_WAYS];
 static uint32_t io_bloom[128]; // buffers that may have entries
-static uint32_t io_bytes, io_entries, io_budget_frame, io_budget_used, io_model = 0xffffffffu;
+static uint32_t io_entries;
+#ifdef HAVE_INDEX_REORDER
+static uint32_t io_bytes, io_budget_frame, io_budget_used, io_model = 0xffffffffu;
 static uint32_t io_stats_frame, io_stats[9]; // draws, indices, orig misses, misses, built, kept, no-colour idx, no-depth-write idx, repeat idx
+#else
+static uint32_t io_stats_frame;
+#endif
 
 extern unsigned ml_experiment_knobs2 __attribute__((weak));
 
@@ -65,10 +85,13 @@ static inline uint32_t io_hash_buf(const vbo *buf) {
 }
 
 static void io_drop(io_entry *e) {
+#ifdef HAVE_INDEX_REORDER
 	if (e->opt) {
 		mark_as_dirty(e->opt);
 		io_bytes -= e->count * 2u;
 	}
+	e->opt = NULL;
+#endif
 #ifdef HAVE_CLUSTER_CULL
 	free(e->clusters);
 	e->clusters = NULL;
@@ -80,7 +103,6 @@ static void io_drop(io_entry *e) {
 			io_entries--;
 	}
 	e->buf = NULL;
-	e->opt = NULL;
 }
 
 void vgl_index_opt_invalidate(const vbo *buf) {
@@ -114,11 +136,12 @@ static void io_flush(void) {
 }
 
 // Scratch, grown on demand (only the GL thread gets here)
+static int io_in_build;
+#ifdef HAVE_INDEX_REORDER
 static uint32_t *s_off, *s_stamp, *s_tris;
 static uint16_t *s_live, *s_copy;
 static uint8_t *s_done;
 static uint32_t s_vcap, s_icap;
-static int io_in_build;
 
 GLboolean vgl_index_opt_has_entries(void) {
 	return (!io_in_build && (io_entries != 0 || s_vcap != 0 || s_icap != 0)) ? GL_TRUE : GL_FALSE;
@@ -137,6 +160,19 @@ void vgl_index_opt_flush(void) {
 	s_vcap = 0;
 	s_icap = 0;
 }
+#else
+GLboolean vgl_index_opt_has_entries(void) {
+	return (!io_in_build && io_entries != 0) ? GL_TRUE : GL_FALSE;
+}
+
+void vgl_index_opt_flush(void) {
+	if (io_in_build)
+		return;
+	io_flush();
+}
+#endif
+
+#ifdef HAVE_INDEX_REORDER
 
 static int io_reserve(uint32_t span, uint32_t count) {
 	if (span > s_vcap) {
@@ -260,6 +296,7 @@ static uint32_t io_reorder(const uint16_t *in, uint32_t count, uint16_t *out, ui
 		out[i] = in[i];
 	return misses + (count - n * 3);
 }
+#endif /* HAVE_INDEX_REORDER */
 
 #ifdef HAVE_CLUSTER_CULL
 /* Cluster culling. A built range is cut into clusters of IO_CLUSTER_TRIS consecutive
@@ -280,6 +317,166 @@ typedef struct io_cluster {
 int32_t vgl_index_opt_runs = -1;
 uint32_t vgl_index_opt_run[IO_RUNS_MAX][2];
 static uint32_t io_cull_stats[4]; // draws culled-tested, indices in, indices culled, draws fully culled
+
+typedef struct __attribute__((packed)) {
+	float c[3];
+	float r;
+	int8_t axis[3];
+	int8_t cosa_q;
+} mcl_cluster_disk;
+
+typedef struct __attribute__((packed)) {
+	uint64_t hash;
+	uint32_t data_offset;
+	uint32_t nclusters;
+} mcl_table_entry;
+
+static SceUID mcl_fd = -1;
+static uint8_t mcl_init_done = 0;
+static uint32_t mcl_entry_count = 0;
+static mcl_table_entry *mcl_table = NULL;
+static uint8_t *mcl_data = NULL;
+static uint32_t mcl_data_base = 0;
+static uint32_t mcl_data_size = 0;
+
+static void mcl_ensure_open(void) {
+	if (mcl_init_done)
+		return;
+	mcl_init_done = 1;
+	static const char *const paths[] = {
+		"host0:/loader/mesh-clusters.bin",
+		"ux0:data/bioshock/loader/mesh-clusters.bin",
+	};
+	for (unsigned i = 0; i < 2; i++) {
+		SceUID fd = sceIoOpen(paths[i], SCE_O_RDONLY, 0);
+		if (fd < 0)
+			continue;
+		uint32_t hdr[4];
+		if (sceIoRead(fd, hdr, sizeof(hdr)) == (int)sizeof(hdr) &&
+		    hdr[0] == 0x314C434Du && hdr[1] == 1u &&
+		    hdr[2] > 0u && hdr[2] <= 65536u) {
+			size_t tbl_sz = (size_t)hdr[2] * sizeof(mcl_table_entry);
+			mcl_table_entry *tbl = (mcl_table_entry *)malloc(tbl_sz);
+			if (tbl && sceIoRead(fd, tbl, tbl_sz) == (int)tbl_sz) {
+				mcl_entry_count = hdr[2];
+				mcl_table = tbl;
+				mcl_data_base = 16u + (uint32_t)tbl_sz;
+				uint32_t dsz = hdr[3];
+				if (dsz > 0u && dsz <= (2u << 20)) {
+					uint8_t *dbuf = (uint8_t *)malloc(dsz);
+					if (dbuf && sceIoRead(fd, dbuf, dsz) == (int)dsz) {
+						mcl_data = dbuf;
+						mcl_data_size = dsz;
+						sceIoClose(fd);
+						mcl_fd = -1;
+						return;
+					}
+					free(dbuf);
+				}
+				mcl_fd = fd;
+				return;
+			}
+			free(tbl);
+		}
+		sceIoClose(fd);
+	}
+}
+
+static int mcl_try_load_clusters(io_entry *e, const uint16_t *src, uint32_t count, const vgl_io_transform *t) {
+	if (!t || !t->vbo || t->vbo->usage != GL_STATIC_DRAW || !t->store || t->stride < 12u || t->components < 3u)
+		return 0;
+	mcl_ensure_open();
+	if ((mcl_data == NULL && mcl_fd < 0) || !mcl_table || mcl_entry_count == 0)
+		return 0;
+	const uint32_t idxs[3] = { src[0], src[count / 2u], src[count - 1u] };
+	float sample_pos[9];
+	const uint8_t *base = (const uint8_t *)t->store + t->offset;
+	for (int k = 0; k < 3; k++) {
+		if (t->offset + idxs[k] * t->stride + 12u > (uint32_t)t->vbo->size)
+			return 0;
+		vgl_fast_memcpy(&sample_pos[k * 3], base + (size_t)idxs[k] * t->stride, 12u);
+	}
+	uint64_t h_idx = XXH3_64bits(src, (size_t)count * 2u) ^ ((uint64_t)count * 0x9e3779b97f4a7c15ull);
+	uint64_t h = h_idx ^ (XXH3_64bits(sample_pos, sizeof(sample_pos)) * 0xbf58476d1ce4e5b9ull);
+	if (!h)
+		h = 1ull;
+
+	uint32_t lo = 0, hi = mcl_entry_count;
+	const mcl_table_entry *found = NULL;
+	while (lo < hi) {
+		uint32_t mid = lo + ((hi - lo) >> 1);
+		uint64_t mh = mcl_table[mid].hash;
+		if (mh == h) {
+			found = &mcl_table[mid];
+			break;
+		} else if (mh < h) {
+			lo = mid + 1u;
+		} else {
+			hi = mid;
+		}
+	}
+	if (!found || found->nclusters == 0 || found->nclusters > 4096u)
+		return 0;
+
+	uint32_t nc = found->nclusters;
+	mcl_cluster_disk stack_raw[64];
+	const mcl_cluster_disk *raw_ro = NULL;
+	mcl_cluster_disk *raw = NULL;
+	io_cluster *cl = (io_cluster *)malloc((size_t)nc * sizeof(io_cluster));
+	if (!cl)
+		return 0;
+	uint32_t bytes = nc * (uint32_t)sizeof(mcl_cluster_disk);
+	if (mcl_data != NULL) {
+		if (found->data_offset < mcl_data_base ||
+		    (found->data_offset - mcl_data_base) + bytes > mcl_data_size) {
+			free(cl);
+			return 0;
+		}
+		raw_ro = (const mcl_cluster_disk *)(mcl_data + (found->data_offset - mcl_data_base));
+	} else {
+		raw = nc <= 64u ? stack_raw : (mcl_cluster_disk *)malloc(bytes);
+		if (!raw) {
+			free(cl);
+			return 0;
+		}
+		int r = sceIoPread(mcl_fd, raw, bytes, (SceOff)found->data_offset);
+		if (r != (int)bytes) {
+			if (raw != stack_raw) free(raw);
+			free(cl);
+			return 0;
+		}
+		raw_ro = raw;
+	}
+	for (uint32_t k = 0; k < nc; k++) {
+		io_cluster *c = &cl[k];
+		uint32_t first = k * (IO_CLUSTER_TRIS * 3u);
+		uint32_t rem = first < count ? count - first : 0u;
+		c->first = first;
+		c->count = rem > (IO_CLUSTER_TRIS * 3u) ? (IO_CLUSTER_TRIS * 3u) : rem;
+		c->c[0] = raw_ro[k].c[0];
+		c->c[1] = raw_ro[k].c[1];
+		c->c[2] = raw_ro[k].c[2];
+		c->r = raw_ro[k].r;
+		c->axis[0] = (float)raw_ro[k].axis[0] / 127.0f;
+		c->axis[1] = (float)raw_ro[k].axis[1] / 127.0f;
+		c->axis[2] = (float)raw_ro[k].axis[2] / 127.0f;
+		c->cosa = (float)raw_ro[k].cosa_q / 127.0f;
+		c->sina = c->cosa > 0.0f ? sqrtf(fmaxf(0.0f, 1.0f - c->cosa * c->cosa)) : 1.0f;
+	}
+	if (raw && raw != stack_raw)
+		free(raw);
+	e->clusters = cl;
+	e->nclusters = nc;
+	e->pos_vbo = t->vbo;
+	e->pos_store = t->store;
+	e->pos_offset = t->offset;
+	e->pos_stride = t->stride;
+	if (t->vbo)
+		((vbo *)t->vbo)->io_cached = GL_TRUE;
+	const uint32_t hb = io_hash_buf(t->vbo) >> 20;
+	io_bloom[hb >> 5] |= 1u << (hb & 31);
+	return 1;
+}
 
 static void io_clusters(io_entry *e, const uint16_t *order, uint32_t count, uint32_t lo, uint32_t span, const vgl_io_transform *t) {
 	if (!t || t->vbo->usage != GL_STATIC_DRAW || t->offset + (lo + span - 1) * t->stride + 12u > (uint32_t)t->vbo->size)
@@ -370,7 +567,7 @@ static inline float io_row(const float *m, int i, int j) { return m[j * 4 + i]; 
 /* Fills vgl_index_opt_run for e under the current transform and cull state. */
 static void io_cull(const io_entry *e, const vgl_io_transform *t) {
 	vgl_index_opt_runs = -1;
-	if (!e->clusters || t->vbo != e->pos_vbo || t->store != e->pos_store || t->offset != e->pos_offset || t->stride != e->pos_stride)
+	if (!e->clusters || e->nclusters <= 1 || t->vbo != e->pos_vbo || t->store != e->pos_store || t->offset != e->pos_offset || t->stride != e->pos_stride)
 		return;
 	const float *m = t->mvp;
 	static uint32_t cache_frame = 0xFFFFFFFFu;
@@ -498,6 +695,7 @@ static void io_cull(const io_entry *e, const vgl_io_transform *t) {
 }
 #endif
 
+#ifdef HAVE_INDEX_REORDER
 static void io_build_inner(io_entry *e, const uint16_t *src, uint32_t count, int fifo, const void *transform) {
 	e->orig_misses = e->misses = count;
 	e->opt = NULL;
@@ -532,17 +730,27 @@ static void io_build_inner(io_entry *e, const uint16_t *src, uint32_t count, int
 #endif
 	if (io_bytes + count * 2u > IO_BYTES_CAP) {
 #ifdef HAVE_CLUSTER_CULL
-		io_clusters(e, s_copy, count, lo, span, t);
+		if (count >= IO_CULL_MIN_INDICES)
+			io_clusters(e, s_copy, count, lo, span, t);
 #endif
 		return;
 	}
-	uint16_t *out = gpu_alloc_mapped_for_gpu(count * 2);
-	if (!out)
+	uint16_t *out = gpu_alloc_mapped_for_gpu_pools_only(count * 2);
+	if (!out) {
+#ifdef HAVE_CLUSTER_CULL
+		if (count >= IO_CULL_MIN_INDICES)
+			io_clusters(e, s_copy, count, lo, span, t);
+#endif
 		return;
+	}
 	// Built in RAM, then copied in one pass to the GPU-mapped store
 	uint16_t *built = malloc(count * 2);
 	if (!built) {
 		vgl_free(out);
+#ifdef HAVE_CLUSTER_CULL
+		if (count >= IO_CULL_MIN_INDICES)
+			io_clusters(e, s_copy, count, lo, span, t);
+#endif
 		return;
 	}
 	const uint32_t misses = io_reorder(s_copy, count, built, lo, span, fifo);
@@ -551,13 +759,15 @@ static void io_build_inner(io_entry *e, const uint16_t *src, uint32_t count, int
 		vgl_free(out);
 		io_stats[5]++;
 #ifdef HAVE_CLUSTER_CULL
-		io_clusters(e, s_copy, count, lo, span, t);
+		if (count >= IO_CULL_MIN_INDICES)
+			io_clusters(e, s_copy, count, lo, span, t);
 #endif
 		return;
 	}
 	vgl_fast_memcpy(out, built, count * 2);
 #ifdef HAVE_CLUSTER_CULL
-	io_clusters(e, built, count, lo, span, t);
+	if (count >= IO_CULL_MIN_INDICES)
+		io_clusters(e, built, count, lo, span, t);
 #endif
 	free(built);
 	e->misses = misses;
@@ -571,6 +781,7 @@ static void io_build(io_entry *e, const uint16_t *src, uint32_t count, int fifo,
 	io_build_inner(e, src, count, fifo, transform);
 	io_in_build = 0;
 }
+#endif /* HAVE_INDEX_REORDER */
 
 const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t count, const uint16_t *src) {
 #ifdef INDEX_OPT_DUMP_ON
@@ -589,23 +800,27 @@ const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t co
 	if (count < IO_MIN_INDICES || buf->usage != GL_STATIC_DRAW || buf->mapped || blend_state || stencil_test_state || !depth_test_state ||
 	    (depth_func != SCE_GXM_DEPTH_FUNC_LESS && depth_func != SCE_GXM_DEPTH_FUNC_LESS_EQUAL))
 		return src;
-	// knobs2 0x10000000: original order; 0x20000000: build for the FIFO model
 	const uint32_t knobs = &ml_experiment_knobs2 ? ml_experiment_knobs2 : 0;
+#ifdef HAVE_INDEX_REORDER
+	// knobs2 0x10000000: original order; 0x20000000: build for the FIFO model
 	const uint32_t model = (knobs >> 28) & 3u;
 	if (model != io_model) {
 		io_flush();
 		io_model = model;
 	}
+#endif
 	if (vgl_framecount - io_stats_frame >= 300) {
+#ifdef HAVE_INDEX_REORDER
 		if (io_stats[0])
 			sceClibPrintf("[index-opt] model %u frames %u draws/f %u idx/f %u misses/f orig %u now %u | built %u kept %u bytes %u | idx/f no-colour %u no-zwrite %u repeat %u\n", model, vgl_framecount - io_stats_frame,
 				io_stats[0] / 300, io_stats[1] / 300, io_stats[2] / 300, io_stats[3] / 300, io_stats[4], io_stats[5], io_bytes, io_stats[6] / 300, io_stats[7] / 300, io_stats[8] / 300);
+		sceClibMemset(io_stats, 0, sizeof(io_stats));
+#endif
 #ifdef HAVE_CLUSTER_CULL
 		if (io_cull_stats[0])
 			sceClibPrintf("[index-cull] draws/f %u idx/f %u culled/f %u whole/f %u\n", io_cull_stats[0] / 300, io_cull_stats[1] / 300, io_cull_stats[2] / 300, io_cull_stats[3] / 300);
 		sceClibMemset(io_cull_stats, 0, sizeof(io_cull_stats));
 #endif
-		sceClibMemset(io_stats, 0, sizeof(io_stats));
 		io_stats_frame = vgl_framecount;
 	}
 	const uint32_t h = (io_hash_buf(buf) ^ (offset * 0x9e3779b1u) ^ ((uint32_t)count * 0x85ebca6bu));
@@ -619,6 +834,7 @@ const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t co
 		}
 	}
 	if (!e) {
+#ifdef HAVE_INDEX_REORDER
 		if (model & 1u)
 			return src;
 		if (io_budget_frame != vgl_framecount) {
@@ -628,6 +844,16 @@ const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t co
 		if (io_budget_used && io_budget_used + (uint32_t)count > IO_FRAME_BUDGET)
 			return src;
 		io_budget_used += (uint32_t)count;
+#elif defined(HAVE_CLUSTER_CULL)
+		static uint32_t mcl_budget_frame = UINT32_MAX;
+		static uint32_t mcl_budget_us = 0;
+		if (mcl_budget_frame != vgl_framecount) {
+			mcl_budget_frame = vgl_framecount;
+			mcl_budget_us = 0;
+		}
+		if ((uint32_t)count >= IO_CULL_MIN_INDICES && mcl_budget_us >= 1500u)
+			return src;
+#endif
 		e = &set[0];
 		for (uint32_t w = 0; w < IO_WAYS; w++) {
 			if (!set[w].buf) {
@@ -647,32 +873,59 @@ const uint16_t *vgl_index_opt_lookup(const vbo *buf, uint32_t offset, int32_t co
 		((vbo *)buf)->io_cached = GL_TRUE;
 		const uint32_t hb = io_hash_buf(buf) >> 20;
 		io_bloom[hb >> 5] |= 1u << (hb & 31);
+#ifdef HAVE_INDEX_REORDER
 #ifdef HAVE_CLUSTER_CULL
 		vgl_io_transform t;
-		io_build(e, src, (uint32_t)count, (model >> 1) & 1u, vgl_index_opt_transform(&t) ? &t : NULL);
+		io_build(e, src, (uint32_t)count, (model >> 1) & 1u, ((uint32_t)count >= IO_CULL_MIN_INDICES && vgl_index_opt_transform(&t)) ? &t : NULL);
 #else
 		io_build(e, src, (uint32_t)count, (model >> 1) & 1u, NULL);
 #endif
+#elif defined(HAVE_CLUSTER_CULL)
+		if ((uint32_t)count >= IO_CULL_MIN_INDICES) {
+			uint32_t t0 = sceKernelGetProcessTimeLow();
+			vgl_io_transform t;
+			if (vgl_index_opt_transform(&t)) {
+				io_in_build = 1;
+				if (!mcl_try_load_clusters(e, src, (uint32_t)count, &t) && (uint32_t)count >= 65536u) {
+					uint32_t lo = 0xffffu, hi = 0u;
+					for (uint32_t i = 0; i < (uint32_t)count; i++) {
+						uint32_t v = src[i];
+						if (v < lo) lo = v;
+						if (v > hi) hi = v;
+					}
+					io_clusters(e, src, (uint32_t)count, lo, hi - lo + 1u, &t);
+				}
+				io_in_build = 0;
+			}
+			mcl_budget_us += sceKernelGetProcessTimeLow() - t0;
+		}
+#endif
 	}
+#ifdef HAVE_INDEX_REORDER
 	if (e->last_frame == vgl_framecount)
 		io_stats[8] += (uint32_t)count;
 	if (blend_color_mask == SCE_GXM_COLOR_MASK_NONE)
 		io_stats[6] += (uint32_t)count;
 	if (!depth_mask_state)
 		io_stats[7] += (uint32_t)count;
-	e->last_frame = vgl_framecount;
 	io_stats[0]++;
 	io_stats[1] += (uint32_t)count;
 	io_stats[2] += e->orig_misses;
 	io_stats[3] += (model & 1u) ? e->orig_misses : e->misses;
+#endif
+	e->last_frame = vgl_framecount;
 #ifdef HAVE_CLUSTER_CULL
-	if (e->clusters && !(knobs & 0x40000000u)) {
+	if (e->clusters && e->count >= IO_CULL_MIN_INDICES && !(knobs & 0x40000000u)) {
 		vgl_io_transform t;
 		if (vgl_index_opt_transform(&t))
 			io_cull(e, &t);
 	}
 #endif
+#ifdef HAVE_INDEX_REORDER
 	return (model & 1u) || !e->opt ? src : e->opt;
+#else
+	return src;
+#endif
 }
 
 #endif

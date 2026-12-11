@@ -171,8 +171,9 @@ char vgl_file_cache_path[256];
 		while (u) { \
 			ubo *b = u->alias ? u->alias : u; \
 			if (b->bind < UBOS_NUM && ubo_buf[b->bind] && ubo_buf[b->bind]->ptr) { \
-				sceGxmSetVertexUniformBuffer(gxm_context, b->idx, (uint8_t *)ubo_buf[b->bind]->ptr + ubo_offset[b->bind]); \
-				ubo_buf[b->bind]->last_frame = vgl_framecount; \
+				vgl_set_vert_ubo_cached(b->idx, (uint8_t *)ubo_buf[b->bind]->ptr + ubo_offset[b->bind]); \
+				if (ubo_buf[b->bind]->last_frame != vgl_framecount) \
+					ubo_buf[b->bind]->last_frame = vgl_framecount; \
 			} \
 			u = (ubo *)u->chain; \
 		} \
@@ -181,8 +182,9 @@ char vgl_file_cache_path[256];
 		ubo *u = p->frag_ubos; \
 		while (u) { \
 			if (u->bind < UBOS_NUM && ubo_buf[u->bind] && ubo_buf[u->bind]->ptr) { \
-				sceGxmSetFragmentUniformBuffer(gxm_context, u->idx, (uint8_t *)ubo_buf[u->bind]->ptr + ubo_offset[u->bind]); \
-				ubo_buf[u->bind]->last_frame = vgl_framecount; \
+				vgl_set_frag_ubo_cached(u->idx, (uint8_t *)ubo_buf[u->bind]->ptr + ubo_offset[u->bind]); \
+				if (ubo_buf[u->bind]->last_frame != vgl_framecount) \
+					ubo_buf[u->bind]->last_frame = vgl_framecount; \
 			} \
 			u = (ubo *)u->chain; \
 		} \
@@ -226,8 +228,9 @@ char vgl_file_cache_path[256];
 		while (u) { \
 			ubo *b = u->alias ? u->alias : u; \
 			if (b->bind < UBOS_NUM && ubo_buf[b->bind] && ubo_buf[b->bind]->ptr) { \
-				sceGxmSetVertexUniformBuffer(gxm_context, b->idx, (uint8_t *)ubo_buf[b->bind]->ptr + ubo_offset[b->bind]); \
-				ubo_buf[b->bind]->last_frame = vgl_framecount; \
+				vgl_set_vert_ubo_cached(b->idx, (uint8_t *)ubo_buf[b->bind]->ptr + ubo_offset[b->bind]); \
+				if (ubo_buf[b->bind]->last_frame != vgl_framecount) \
+					ubo_buf[b->bind]->last_frame = vgl_framecount; \
 			} \
 			u = (ubo *)u->chain; \
 		} \
@@ -236,22 +239,151 @@ char vgl_file_cache_path[256];
 		ubo *u = p->frag_ubos; \
 		while (u) { \
 			if (u->bind < UBOS_NUM && ubo_buf[u->bind] && ubo_buf[u->bind]->ptr) { \
-				sceGxmSetFragmentUniformBuffer(gxm_context, u->idx, (uint8_t *)ubo_buf[u->bind]->ptr + ubo_offset[u->bind]); \
-				ubo_buf[u->bind]->last_frame = vgl_framecount; \
+				vgl_set_frag_ubo_cached(u->idx, (uint8_t *)ubo_buf[u->bind]->ptr + ubo_offset[u->bind]); \
+				if (ubo_buf[u->bind]->last_frame != vgl_framecount) \
+					ubo_buf[u->bind]->last_frame = vgl_framecount; \
 			} \
 			u = (ubo *)u->chain; \
 		} \
 	}
 #endif
 	
+static SceGxmVertexProgram *gxm_state_vprog = NULL;
+static SceGxmFragmentProgram *gxm_state_fprog = NULL;
+static const void *gxm_state_vstream[VERTEX_ATTRIBS_NUM];
+static uint32_t gxm_state_vstream_valid = 0;
+static SceGxmTexture gxm_state_ftex[TEXTURE_IMAGE_UNITS_NUM];
+static texture *gxm_state_ftex_ptr[TEXTURE_IMAGE_UNITS_NUM];
+static uint32_t gxm_state_ftex_valid = 0;
+static SceGxmTexture gxm_state_vtex[TEXTURE_IMAGE_UNITS_NUM];
+static texture *gxm_state_vtex_ptr[TEXTURE_IMAGE_UNITS_NUM];
+static uint32_t gxm_state_vtex_valid = 0;
+static const void *gxm_state_vubo[16];
+static uint32_t gxm_state_vubo_valid = 0;
+static const void *gxm_state_fubo[16];
+static uint32_t gxm_state_fubo_valid = 0;
+
+void vgl_reset_gxm_state_cache(void) {
+	gxm_state_vprog = NULL;
+	gxm_state_fprog = NULL;
+	gxm_state_vstream_valid = 0;
+	gxm_state_ftex_valid = 0;
+	gxm_state_vtex_valid = 0;
+	gxm_state_vubo_valid = 0;
+	gxm_state_fubo_valid = 0;
+	dirty_shader_vert_unifs = GL_TRUE;
+	dirty_shader_frag_unifs = GL_TRUE;
+}
+
+static inline __attribute__((always_inline)) void vgl_set_vert_ubo_cached(uint32_t idx, const void *ptr) {
+	if (idx < 16u) {
+		const uint32_t bit = 1u << idx;
+		if ((gxm_state_vubo_valid & bit) && gxm_state_vubo[idx] == ptr)
+			return;
+		gxm_state_vubo_valid |= bit;
+		gxm_state_vubo[idx] = ptr;
+	}
+	sceGxmSetVertexUniformBuffer(gxm_context, idx, ptr);
+}
+
+static inline __attribute__((always_inline)) void vgl_set_frag_ubo_cached(uint32_t idx, const void *ptr) {
+	if (idx < 16u) {
+		const uint32_t bit = 1u << idx;
+		if ((gxm_state_fubo_valid & bit) && gxm_state_fubo[idx] == ptr)
+			return;
+		gxm_state_fubo_valid |= bit;
+		gxm_state_fubo[idx] = ptr;
+	}
+	sceGxmSetFragmentUniformBuffer(gxm_context, idx, ptr);
+}
+
+static inline __attribute__((always_inline)) void vgl_set_vert_prog(SceGxmVertexProgram *vp) {
+	if (gxm_state_vprog != vp) {
+		gxm_state_vprog = vp;
+		sceGxmSetVertexProgram(gxm_context, vp);
+	}
+}
+
+static inline __attribute__((always_inline)) void vgl_set_frag_prog(SceGxmFragmentProgram *fp) {
+	if (gxm_state_fprog != fp) {
+		gxm_state_fprog = fp;
+		sceGxmSetFragmentProgram(gxm_context, fp);
+	}
+}
+
+static inline __attribute__((always_inline)) void vgl_set_vert_stream(int idx, const void *ptr) {
+	const uint32_t bit = 1u << idx;
+	if ((gxm_state_vstream_valid & bit) && gxm_state_vstream[idx] == ptr)
+		return;
+	gxm_state_vstream_valid |= bit;
+	gxm_state_vstream[idx] = ptr;
+	sceGxmSetVertexStream(gxm_context, idx, ptr);
+}
+
+static inline __attribute__((always_inline)) void vgl_set_frag_tex_cached(int unit, texture *tex) {
+#ifdef HAVE_TEX_CACHE
+	if (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) {
+		gxm_state_ftex_valid &= ~(1u << unit);
+		vgl_bind_frag_tex(gxm_context, unit, tex);
+		return;
+	}
+#else
+	if (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) {
+		gxm_state_ftex_valid &= ~(1u << unit);
+		sceGxmSetFragmentTexture(gxm_context, unit, &texture_slots[0].gxm_tex);
+		return;
+	}
+#endif
+	const uint32_t bit = 1u << unit;
+	if ((gxm_state_ftex_valid & bit) && gxm_state_ftex_ptr[unit] == tex) {
+		uint32_t a[4], b[4];
+		__builtin_memcpy(a, &gxm_state_ftex[unit], 16);
+		__builtin_memcpy(b, &tex->gxm_tex, 16);
+		if (a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3])
+			return;
+	}
+	gxm_state_ftex_valid |= bit;
+	gxm_state_ftex_ptr[unit] = tex;
+	gxm_state_ftex[unit] = tex->gxm_tex;
+	sceGxmSetFragmentTexture(gxm_context, unit, &tex->gxm_tex);
+}
+
+static inline __attribute__((always_inline)) void vgl_set_vert_tex_cached(int unit, texture *tex) {
+#ifdef HAVE_TEX_CACHE
+	if (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) {
+		gxm_state_vtex_valid &= ~(1u << unit);
+		sceGxmSetVertexTexture(gxm_context, unit, &texture_slots[0].gxm_tex);
+		return;
+	}
+#else
+	if (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) {
+		gxm_state_vtex_valid &= ~(1u << unit);
+		sceGxmSetVertexTexture(gxm_context, unit, &texture_slots[0].gxm_tex);
+		return;
+	}
+#endif
+	const uint32_t bit = 1u << unit;
+	if ((gxm_state_vtex_valid & bit) && gxm_state_vtex_ptr[unit] == tex) {
+		uint32_t a[4], b[4];
+		__builtin_memcpy(a, &gxm_state_vtex[unit], 16);
+		__builtin_memcpy(b, &tex->gxm_tex, 16);
+		if (a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3])
+			return;
+	}
+	gxm_state_vtex_valid |= bit;
+	gxm_state_vtex_ptr[unit] = tex;
+	gxm_state_vtex[unit] = tex->gxm_tex;
+	sceGxmSetVertexTexture(gxm_context, unit, &tex->gxm_tex);
+}
+
 #ifdef HAVE_POW1_VARIANT
 #define set_frag_program_variant() \
 	{ \
 		SceGxmFragmentProgram *variant = pow1_variant_fprog(p, is_fbo_float); \
-		sceGxmSetFragmentProgram(gxm_context, variant ? variant : p->fprog); \
+		vgl_set_frag_prog(variant ? variant : p->fprog); \
 	}
 #else
-#define set_frag_program_variant() sceGxmSetFragmentProgram(gxm_context, p->fprog);
+#define set_frag_program_variant() vgl_set_frag_prog(p->fprog);
 #endif
 #ifdef HAVE_ACCURATE_MSAA
 #define setup_frag_program_checked(ret_stmt) \
@@ -454,9 +586,11 @@ typedef struct {
 	int16_t env_word; // EnvironmentParameters (F32 vec3) in unif_fbuffer, -1 none, -2 unknown
 #endif
 #ifdef HAVE_CLUSTER_CULL
-	int8_t io_cull; // index_opt.c: 0 unknown, 1 plain object-to-clip transform, -1 not
+	int8_t io_cull; // index_opt.c: 0 unknown, 1 LocalToProjection, 2 ViewProjection*LocalToWorld, -1 not
 	uint8_t io_pos_attr;
 	uint16_t io_mvp_word;
+	uint16_t io_vp_word;
+	uint16_t io_lw_word;
 #endif
 #ifdef HAVE_BIOSHOCK_RENDERER
 	uint8_t validation; // Result of glValidateProgram (PROG_NOT_VALIDATED, PROG_VALIDATED, PROG_UBO_MISSING)
@@ -496,15 +630,36 @@ typedef struct {
 	SceGxmVertexProgram *vprog;
 } vertex_layout_cache_entry;
 
-#define VERTEX_LAYOUT_CACHE_ENTRIES 4
+#define VERTEX_LAYOUT_CACHE_SETS 8
+#define VERTEX_LAYOUT_CACHE_WAYS 4
 static uint32_t vertex_program_layout_current_ver = 0;
-static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
-static uint8_t vertex_layout_cache_id = 0;
+static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_SETS][VERTEX_LAYOUT_CACHE_WAYS] = {};
+static uint8_t vertex_layout_cache_id[VERTEX_LAYOUT_CACHE_SETS] = {};
+
+static inline __attribute__((always_inline)) uint32_t vertex_layout_set_idx(const program *p) {
+	return ((uint32_t)(uintptr_t)p >> 6) & (VERTEX_LAYOUT_CACHE_SETS - 1);
+}
+
+static inline __attribute__((always_inline)) GLboolean vertex_layout_packed_matches(const program *p, const vertex_layout_cache_entry *entry) {
+	if (!entry->is_packed || p->attr_num <= 1)
+		return GL_TRUE;
+	const uint8_t first_idx = p->attr_map[0];
+	const uint32_t first_vbo = cur_vao->vertex_attrib_vbo[first_idx];
+	const uint32_t first_off = cur_vao->vertex_attrib_offsets[first_idx];
+	for (int i = 1; i < p->attr_num; i++) {
+		const uint8_t attr_idx = p->attr_map[i];
+		if (cur_vao->vertex_attrib_vbo[attr_idx] != first_vbo ||
+			(cur_vao->vertex_attrib_offsets[attr_idx] - first_off) != entry->attr[i].offset)
+			return GL_FALSE;
+	}
+	return GL_TRUE;
+}
 
 static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup(program *p, uint8_t type, uint8_t variant) {
-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant) {
+	vertex_layout_cache_entry *ways = vertex_layout_cache[vertex_layout_set_idx(p)];
+	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_WAYS; i++) {
+		vertex_layout_cache_entry *entry = &ways[i];
+		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant && vertex_layout_packed_matches(p, entry)) {
 			return entry;
 		}
 	}
@@ -512,9 +667,10 @@ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_l
 }
 
 static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup_simple(program *p, uint8_t type) {
-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version) {
+	vertex_layout_cache_entry *ways = vertex_layout_cache[vertex_layout_set_idx(p)];
+	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_WAYS; i++) {
+		vertex_layout_cache_entry *entry = &ways[i];
+		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && vertex_layout_packed_matches(p, entry)) {
 			return entry;
 		}
 	}
@@ -523,8 +679,10 @@ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_l
 
 static inline __attribute__((always_inline)) void vertex_layout_cache_insert(program *p, uint8_t type, uint8_t variant,
 	GLboolean is_packed, GLboolean is_full_vbo, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
-	vertex_layout_cache_entry *entry = &vertex_layout_cache[vertex_layout_cache_id];
-	vertex_layout_cache_id = (vertex_layout_cache_id + 1) & (VERTEX_LAYOUT_CACHE_ENTRIES - 1);
+	uint32_t set = vertex_layout_set_idx(p);
+	uint8_t idx = vertex_layout_cache_id[set];
+	vertex_layout_cache_id[set] = (idx + 1) & (VERTEX_LAYOUT_CACHE_WAYS - 1);
+	vertex_layout_cache_entry *entry = &vertex_layout_cache[set][idx];
 	entry->prog = p;
 	entry->vao = cur_vao;
 	entry->prog_version = p->vertex_layout_version;
@@ -1026,6 +1184,14 @@ static inline __attribute__((always_inline)) size_t serialized_shader_size(shade
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 	sz += sizeof(glsl_samplers_info) * s->sized_samplers_num + sizeof(uint8_t);
 #endif
+	sz += sizeof(uint8_t);
+	uint8_t ubo_cnt = 0;
+	for (block_uniform *b = s->unif_blk; b && ubo_cnt < 16u; b = (block_uniform *)b->chain) {
+		size_t nlen = strlen(b->name);
+		if (nlen > 127u) nlen = 127u;
+		sz += 2u + nlen;
+		ubo_cnt++;
+	}
 	return sz;
 }
 
@@ -1058,6 +1224,21 @@ void *serialize_shader(void *out, size_t *sz, shader *s, GLboolean save_bindings
 		buf += sizeof(glsl_samplers_info) * s->sized_samplers_num;
 	}
 #endif
+	uint8_t ubo_cnt = 0;
+	for (block_uniform *b = s->unif_blk; b && ubo_cnt < 16u; b = (block_uniform *)b->chain)
+		ubo_cnt++;
+	*buf++ = ubo_cnt;
+	uint8_t ubo_i = 0;
+	for (block_uniform *b = s->unif_blk; b && ubo_i < ubo_cnt; b = (block_uniform *)b->chain, ubo_i++) {
+		size_t nlen = strlen(b->name);
+		if (nlen > 127u) nlen = 127u;
+		*buf++ = b->idx;
+		*buf++ = (uint8_t)nlen;
+		if (nlen) {
+			vgl_fast_memcpy(buf, b->name, nlen);
+			buf += nlen;
+		}
+	}
 	vgl_fast_memcpy(buf, s->prog, s->size);
 	return _out;
 }
@@ -1079,6 +1260,22 @@ void unserialize_shader(void *in, size_t sz, shader *s, GLboolean load_bindings)
 		buf += sizeof(glsl_samplers_info) * s->sized_samplers_num;
 	}
 #endif
+	uint8_t ubo_cnt = *buf++;
+	for (uint8_t i = 0; i < ubo_cnt; i++) {
+		uint8_t u_idx = *buf++;
+		uint8_t nlen = *buf++;
+		block_uniform *b = (block_uniform *)vglMalloc(sizeof(block_uniform));
+		if (b) {
+			b->idx = u_idx;
+			if (nlen > sizeof(b->name) - 1u) nlen = sizeof(b->name) - 1u;
+			if (nlen)
+				vgl_fast_memcpy(b->name, buf, nlen);
+			b->name[nlen] = 0;
+			b->chain = s->unif_blk;
+			s->unif_blk = b;
+		}
+		buf += nlen;
+	}
 	s->size = sz - ((uintptr_t)buf - (uintptr_t)in);
 	s->prog = (SceGxmProgram *)vglMalloc(s->size);
 	vgl_fast_memcpy((SceGxmProgram *)s->prog, buf, s->size);
@@ -1122,7 +1319,25 @@ static GLboolean validate_and_unserialize_shader(void *buffer, size_t size, shad
 		return GL_FALSE;
 	offset += (size_t)sampler_count * sizeof(glsl_samplers_info);
 #endif
-	if (offset == size)
+	if (offset >= size)
+		return GL_FALSE;
+	uint8_t ubo_count = ((uint8_t *)buffer)[offset++];
+	if (ubo_count > 16u)
+		return GL_FALSE;
+	for (uint8_t i = 0; i < ubo_count; i++) {
+		if (offset + 2u > size)
+			return GL_FALSE;
+		uint8_t nlen = ((uint8_t *)buffer)[offset + 1u];
+		offset += 2u;
+		if (nlen >= 128u || offset + nlen > size)
+			return GL_FALSE;
+		offset += nlen;
+	}
+	if (offset + 4u > size)
+		return GL_FALSE;
+	uint32_t gxp_magic = 0;
+	vgl_fast_memcpy(&gxp_magic, (uint8_t *)buffer + offset, sizeof(uint32_t));
+	if (gxp_magic != 0x00505847u)
 		return GL_FALSE;
 	for (uint32_t i = 0; i < matrix_count; ++i) {
 		uint32_t index;
@@ -1222,7 +1437,7 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
 	if (!s->prog)
 		return;
 #ifdef HAVE_SHADER_PACK
-	if (s->stage_hash && !s->unif_blk) {
+	if (s->stage_hash) {
 		size_t sz;
 		void *buf = serialize_shader(NULL, &sz, s, save_bindings);
 		if (buf) {
@@ -1250,7 +1465,7 @@ void reset_custom_shaders(void) {
 
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
 	sceClibMemset(&vertex_layout_cache, 0, sizeof(vertex_layout_cache));
-	vertex_layout_cache_id = 0;
+	sceClibMemset(&vertex_layout_cache_id, 0, sizeof(vertex_layout_cache_id));
 #endif
 
 	// Init custom shaders
@@ -1314,7 +1529,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			vgl_bind_frag_tex(gxm_context, i, tex);
+			vgl_set_frag_tex_cached(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1363,11 +1578,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
 				tex->overridden = GL_FALSE;
 			}
-#ifdef HAVE_TEX_CACHE
-			sceGxmSetVertexTexture(gxm_context, i, (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
-#else
-			sceGxmSetVertexTexture(gxm_context, i, (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
-#endif
+			vgl_set_vert_tex_cached(i, tex);
 #ifndef SAMPLERS_SPEEDHACK
 		}
 #endif
@@ -1386,16 +1597,16 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 		if (!vertex_layout_setup_ptrs(p, layout_entry->is_packed, lowest, highest - lowest, highest, ptrs))
 			return;
 		p->vprog = layout_entry->vprog;
-		sceGxmSetVertexProgram(gxm_context, p->vprog);
+		vgl_set_vert_prog(p->vprog);
 		upload_uniforms();
 		for (int j = 0; j < drawcount; j++) {
 			for (int i = 0; i < p->attr_num; i++) {
 				uint8_t attr_idx = p->attr_map[i];
 				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
 					if (layout_entry->is_packed) {
-						sceGxmSetVertexStream(gxm_context, i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
+						vgl_set_vert_stream(i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
 					} else {
-						sceGxmSetVertexStream(gxm_context, i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
+						vgl_set_vert_stream(i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
 					}
 				}
 			}
@@ -1518,7 +1729,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_MULTI_DRAW, 0, is_packed, GL_FALSE, attributes, streams);
 #endif
-	sceGxmSetVertexProgram(gxm_context, p->vprog);
+	vgl_set_vert_prog(p->vprog);
 
 	// Uploading both fragment and vertex uniforms data
 	upload_uniforms();
@@ -1531,14 +1742,14 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 			if (is_active) {
 #ifdef STRICT_DRAW_COMPLIANCE
 				if (is_packed[i])
-					sceGxmSetVertexStream(gxm_context, i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
+					vgl_set_vert_stream(i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
 				else
-					sceGxmSetVertexStream(gxm_context, i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
+					vgl_set_vert_stream(i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
 #else
 				if (is_packed)
-					sceGxmSetVertexStream(gxm_context, i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
+					vgl_set_vert_stream(i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
 				else
-					sceGxmSetVertexStream(gxm_context, i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
+					vgl_set_vert_stream(i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
 #endif
 			}
 		}
@@ -1600,7 +1811,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			vgl_bind_frag_tex(gxm_context, i, tex);
+			vgl_set_frag_tex_cached(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1649,11 +1860,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
 				tex->overridden = GL_FALSE;
 			}
-#ifdef HAVE_TEX_CACHE
-			sceGxmSetVertexTexture(gxm_context, i, (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
-#else
-			sceGxmSetVertexTexture(gxm_context, i, (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
-#endif
+			vgl_set_vert_tex_cached(i, tex);
 #ifndef SAMPLERS_SPEEDHACK
 		}
 #endif
@@ -1672,17 +1879,17 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 		if (!vertex_layout_setup_ptrs(p, layout_entry->is_packed, first, count, count, ptrs))
 			return GL_FALSE;
 		p->vprog = layout_entry->vprog;
-		sceGxmSetVertexProgram(gxm_context, p->vprog);
+		vgl_set_vert_prog(p->vprog);
 		upload_uniforms();
 		for (int i = 0; i < p->attr_num; i++) {
 			uint8_t attr_idx = p->attr_map[i];
 			if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
 				if (layout_entry->is_packed)
-					sceGxmSetVertexStream(gxm_context, i, ptrs[0]);
+					vgl_set_vert_stream(i, ptrs[0]);
 				else
-					sceGxmSetVertexStream(gxm_context, i, ptrs[i]);
+					vgl_set_vert_stream(i, ptrs[i]);
 			} else {
-				sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+				vgl_set_vert_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
 			}
 		}
 #ifdef HAVE_PROFILING
@@ -1836,7 +2043,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ARRAYS, layout_variant, is_packed, GL_FALSE, attributes, streams);
 #endif
-	sceGxmSetVertexProgram(gxm_context, p->vprog);
+	vgl_set_vert_prog(p->vprog);
 
 	// Uploading both fragment and vertex uniforms data
 	upload_uniforms();
@@ -1847,16 +2054,16 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
 		if (is_active) {
 #ifdef DRAW_SPEEDHACK
-			sceGxmSetVertexStream(gxm_context, i, ptrs[i]);
+			vgl_set_vert_stream(i, ptrs[i]);
 #else
 #ifdef STRICT_DRAW_COMPLIANCE
-			sceGxmSetVertexStream(gxm_context, i, is_packed[i] ? ptrs[0] : ptrs[i]);
+			vgl_set_vert_stream(i, is_packed[i] ? ptrs[0] : ptrs[i]);
 #else
-			sceGxmSetVertexStream(gxm_context, i, is_packed ? ptrs[0] : ptrs[i]);
+			vgl_set_vert_stream(i, is_packed ? ptrs[0] : ptrs[i]);
 #endif
 #endif
 		} else {
-			sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+			vgl_set_vert_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
 		}
 	}
 #ifdef HAVE_PROFILING
@@ -1915,7 +2122,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			vgl_bind_frag_tex(gxm_context, i, tex);
+			vgl_set_frag_tex_cached(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1964,11 +2171,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
 				tex->overridden = GL_FALSE;
 			}
-#ifdef HAVE_TEX_CACHE
-			sceGxmSetVertexTexture(gxm_context, i, (tex->async_state || tex->last_frame == OBJ_CACHED || tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
-#else
-			sceGxmSetVertexTexture(gxm_context, i, (tex->status != TEX_VALID || (uintptr_t)tex->data <= 1u) ? &texture_slots[0].gxm_tex : &tex->gxm_tex);
-#endif
+			vgl_set_vert_tex_cached(i, tex);
 #ifndef SAMPLERS_SPEEDHACK
 		}
 #endif
@@ -2006,17 +2209,17 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 			if (!vertex_layout_setup_ptrs(p, layout_entry->is_packed, 0, top_idx, top_idx, ptrs))
 				return GL_FALSE;
 			p->vprog = layout_entry->vprog;
-			sceGxmSetVertexProgram(gxm_context, p->vprog);
+			vgl_set_vert_prog(p->vprog);
 			upload_uniforms();
 			for (int i = 0; i < p->attr_num; i++) {
 				uint8_t attr_idx = p->attr_map[i];
 				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
 					if (layout_entry->is_packed)
-						sceGxmSetVertexStream(gxm_context, i, ptrs[0]);
+						vgl_set_vert_stream(i, ptrs[0]);
 					else
-						sceGxmSetVertexStream(gxm_context, i, ptrs[i]);
+						vgl_set_vert_stream(i, ptrs[i]);
 				} else {
-					sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+					vgl_set_vert_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
 				}
 			}
 #ifdef HAVE_PROFILING
@@ -2235,7 +2438,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
 	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
 #endif
-	sceGxmSetVertexProgram(gxm_context, p->vprog);
+	vgl_set_vert_prog(p->vprog);
 
 	// Uploading both fragment and vertex uniforms data
 	upload_uniforms();
@@ -2246,16 +2449,16 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
 		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
 		if (is_active) {
 #ifdef DRAW_SPEEDHACK
-			sceGxmSetVertexStream(gxm_context, i, ptrs[i]);
+			vgl_set_vert_stream(i, ptrs[i]);
 #else
 #ifdef STRICT_DRAW_COMPLIANCE
-			sceGxmSetVertexStream(gxm_context, i, is_packed[i] ? ptrs[0] : ptrs[i]);
+			vgl_set_vert_stream(i, is_packed[i] ? ptrs[0] : ptrs[i]);
 #else
-			sceGxmSetVertexStream(gxm_context, i, is_packed ? ptrs[0] : ptrs[i]);
+			vgl_set_vert_stream(i, is_packed ? ptrs[0] : ptrs[i]);
 #endif
 #endif
 		} else {
-			sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+			vgl_set_vert_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
 		}
 	}
 #ifdef HAVE_PROFILING
@@ -2276,7 +2479,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
 	setup_frag_program();
 
 	// Setting up required vertex shader
-	sceGxmSetVertexProgram(gxm_context, p->vprog);
+	vgl_set_vert_prog(p->vprog);
 
 	// Uploading textures on relative texture units
 	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
@@ -2290,7 +2493,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
 #ifndef TEXTURES_SPEEDHACK
 			vgl_mark_tex_used(tex);
 #endif
-			vgl_bind_frag_tex(gxm_context, i, tex);
+			vgl_set_frag_tex_cached(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -3200,7 +3403,7 @@ static void shd_pp_memo_store(uint64_t raw_hash, const char *pp_src, uint32_t pp
 }
 
 static GLboolean shd_clone_compiled_stage(shader *dst, const shader *src) {
-	if (!dst || !src || !src->prog || src->unif_blk)
+	if (!dst || !src || !src->prog)
 		return GL_FALSE;
 #ifdef HAVE_POW1_VARIANT
 	if (src->type == GL_FRAGMENT_SHADER && src->variant_state == 0)
@@ -3242,11 +3445,7 @@ void glCompileShader(GLuint handle) {
 	if (!glIsShader(handle)) {
 		SET_GL_ERROR(GL_INVALID_VALUE)
 	}
-	// If vitaShaRK is not enabled, we try to initialize it
-	if (!is_shark_online && !start_shader_compiler()) {
-		SET_GL_ERROR(GL_INVALID_OPERATION)
-	}
-	
+
 	// Grabbing passed shader
 	shader *s = shaders[handle - ML_SHADER_HANDLE_BASE - 1];
 
@@ -3274,7 +3473,7 @@ void glCompileShader(GLuint handle) {
 		/* Same-session duplicate raw stage already compiled in RAM */
 		for (GLuint i = 0; i < MAX_CUSTOM_SHADERS; i++) {
 			shader *other = shaders[i];
-			if (other && other != s && other->type == s->type && other->raw_hash == s->raw_hash && other->prog && !other->unif_blk) {
+			if (other && other != s && other->type == s->type && other->raw_hash == s->raw_hash && other->prog) {
 				if (shd_clone_compiled_stage(s, other)) {
 #ifdef HAVE_ASYNC_SHADERS
 					s->sync_link = (other->sync_link || shd_prog_needs_sync_link(s->prog)) ? 1 : 0;
@@ -3287,8 +3486,9 @@ void glCompileShader(GLuint handle) {
 
 		/* Check 16-slot preprocessed GLSL ring memo before running C++ preprocessor */
 		if (!s->is_preprocessed && !shd_pp_memo_lookup(s)) {
-			if (!glsl_preprocess_shader(s))
+			if (!glsl_preprocess_shader(s)) {
 				return;
+			}
 			shd_pp_memo_store(s->raw_hash, s->source, s->size);
 		}
 
@@ -3333,8 +3533,9 @@ void glCompileShader(GLuint handle) {
 		glsl_bindings_map = saved_map;
 		glsl_is_first_shader = saved_first;
 		glsl_sema_mode = saved_mode;
-		if (!ok)
+		if (!ok) {
 			return;
+		}
 
 		char *pow1_text = NULL;
 #ifdef HAVE_POW1_VARIANT
@@ -3343,10 +3544,16 @@ void glCompileShader(GLuint handle) {
 #endif
 #ifdef HAVE_ASYNC_SHADERS
 		if (vgl_shader_async_mode > 0 && !s->sync_link) {
-			if (shd_async_enqueue(s, pow1_text, &decls))
+			if (shd_async_enqueue(s, pow1_text, &decls)) {
 				return;
+			}
 		}
 #endif
+		/* Lazy-init runtime shader compiler ONLY on cache miss */
+		if (!is_shark_online && !start_shader_compiler()) {
+			if (pow1_text) vgl_free(pow1_text);
+			SET_GL_ERROR(GL_INVALID_OPERATION)
+		}
 		/* Synchronous stage compile (Mode 0, sync_link water/UBO shader, or worker queue full) */
 #ifdef HAVE_SHADER_CACHE
 		char fname[256];
@@ -3413,6 +3620,9 @@ void glCompileShader(GLuint handle) {
 
 	if (s->is_glsl) {
 		if (!glsl_translator_process(s)) return;
+	}
+	if (!is_shark_online && !start_shader_compiler()) {
+		SET_GL_ERROR(GL_INVALID_OPERATION)
 	}
 	vgl_compile_shader(s, GL_FALSE);
 }
@@ -3709,9 +3919,12 @@ void glDeleteProgram(GLuint prog) {
 #endif
 		p->vprog = NULL;
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
-		for (uint32_t k = 0; k < VERTEX_LAYOUT_CACHE_ENTRIES; k++) {
-			if (vertex_layout_cache[k].prog == p)
-				vertex_layout_cache[k].prog = NULL;
+		{
+			uint32_t set = vertex_layout_set_idx(p);
+			for (uint32_t k = 0; k < VERTEX_LAYOUT_CACHE_WAYS; k++) {
+				if (vertex_layout_cache[set][k].prog == p)
+					vertex_layout_cache[set][k].prog = NULL;
+			}
 		}
 #endif
 		if (p->vert_uniforms) {
@@ -4709,12 +4922,28 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
 	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
 		if (dst_type == type) { \
 			if (u->vptr) { \
-				__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
-				dirty_shader_vert_unifs = GL_TRUE; \
+				uint32_t *vp = (uint32_t *)u->vptr; \
+				const uint32_t *sp = (const uint32_t *)p; \
+				int diff = (vp[0] != sp[0]); \
+				if (size > 1) diff |= (vp[1] != sp[1]); \
+				if (size > 2) diff |= (vp[2] != sp[2]); \
+				if (size > 3) diff |= (vp[3] != sp[3]); \
+				if (diff) { \
+					__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
+					dirty_shader_vert_unifs = GL_TRUE; \
+				} \
 			} \
 			if (u->fptr) { \
-				__builtin_memcpy(u->fptr, p, size * sizeof(uint32_t)); \
-				dirty_shader_frag_unifs = GL_TRUE; \
+				uint32_t *fp = (uint32_t *)u->fptr; \
+				const uint32_t *sp = (const uint32_t *)p; \
+				int diff = (fp[0] != sp[0]); \
+				if (size > 1) diff |= (fp[1] != sp[1]); \
+				if (size > 2) diff |= (fp[2] != sp[2]); \
+				if (size > 3) diff |= (fp[3] != sp[3]); \
+				if (diff) { \
+					__builtin_memcpy(u->fptr, p, size * sizeof(uint32_t)); \
+					dirty_shader_frag_unifs = GL_TRUE; \
+				} \
 			} \
 		} else { \
 			if (u->vptr) { \
@@ -5199,7 +5428,6 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
 #endif
 
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
-	uint32_t old_offset = cur_vao->vertex_attrib_offsets[index];
 	uint32_t old_vbo = cur_vao->vertex_attrib_vbo[index];
 	SceGxmAttributeFormat old_format = cur_vao->vertex_attrib_config[index].format;
 	uint8_t old_component_count = cur_vao->vertex_attrib_config[index].componentCount;
@@ -5248,7 +5476,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
 	attributes->componentCount = size;
 	streams->stride = stride ? stride : bpe * size;
 #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
-	if (old_offset != cur_vao->vertex_attrib_offsets[index] || old_vbo != cur_vao->vertex_attrib_vbo[index] || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
+	if ((old_vbo == 0) != (cur_vao->vertex_attrib_vbo[index] == 0) || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
 		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
 	}
 #endif
@@ -5932,6 +6160,7 @@ void vglVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean nor
 	}
 
 	// Setting vertex stream to passed index in sceGxm
+	gxm_state_vstream_valid &= ~(1u << index);
 	sceGxmSetVertexStream(gxm_context, index, ptr);
 #endif
 }
@@ -5941,6 +6170,7 @@ void vglVertexAttribPointerMapped(GLuint index, const GLvoid *pointer) {
 
 #ifdef ENABLE_LEGACY_PIPELINE
 	// Setting vertex stream to passed index in sceGxm
+	gxm_state_vstream_valid &= ~(1u << index);
 	sceGxmSetVertexStream(gxm_context, index, pointer);
 #endif
 }
@@ -6064,9 +6294,19 @@ uint32_t vgl_index_opt_program_info(uint32_t *vhash, uint32_t *fhash) {
  * are all on this list (none moves a vertex; LocalToProjection required, so
  * gl_Position = LocalToProjection * Position) and that sample no texture, with
  * Position read from a VBO as 3 or 4 floats. */
-static const char *const io_plain_uniforms[] = {"LocalToProjection", "AmbientColorLow", "AmbientColorHigh", "LocalToWorldRotation",
-	"LightmapLightColors", "CameraWorldPosition", "SpotLightMask", "TextureTransform", "TextureTransform2", "DynamicLightVectors",
-	"DynamicLightInvRadiuses", "UniformMultiplyColor", "LightmapCoordinateScaleBias", "CanvasColor"};
+static const char *const io_plain_uniforms[] = {
+	"LocalToProjection", "LocalToWorld", "ViewProjection",
+	"AmbientColorLow", "AmbientColorHigh", "AmbientControls", "LocalToWorldRotation",
+	"LightmapLightColors", "LightMasks", "LightMapScale", "LightmapCoordinateScaleBias",
+	"CameraWorldPosition", "SpotLightMask", "TextureTransform", "TextureTransform2",
+	"DynamicLightVectors", "DynamicLightInvRadiuses", "UniformMultiplyColor", "CanvasColor",
+	"EnvironmentParameters", "RimLightingColorAndExponent",
+	"SpecularPower", "LightColorTimesSpecularColor",
+	"DirectionalLightColor", "LightDirectionAndbDirectional",
+	"LowerSkyColor", "UpperSkyColor",
+	"FogOneOverSquaredRange", "FogStartSquared", "FogColor",
+	"DecalMatrix", "DecalLocation", "DecalOffset"
+};
 
 int vgl_index_opt_transform(vgl_io_transform *t) {
 	if (!cur_program)
@@ -6081,7 +6321,7 @@ int vgl_index_opt_transform(vgl_io_transform *t) {
 	if (p->io_cull == 0) {
 		p->io_cull = -1;
 		const SceGxmProgram *vp = p->vshader->prog;
-		int mvp = -1, ok = 1;
+		int mvp = -1, vp_idx = -1, lw_idx = -1, ok = 1;
 		const uint32_t n = sceGxmProgramGetParameterCount(vp);
 		for (uint32_t i = 0; i < n && ok; i++) {
 			const SceGxmProgramParameter *q = sceGxmProgramGetParameter(vp, i);
@@ -6104,16 +6344,35 @@ int vgl_index_opt_transform(vgl_io_transform *t) {
 					ok = 0;
 				else
 					mvp = (int)sceGxmProgramParameterGetResourceIndex(q);
+			} else if (!strcmp(name, "ViewProjection")) {
+				if (sceGxmProgramParameterGetType(q) != SCE_GXM_PARAMETER_TYPE_F32 || sceGxmProgramParameterGetComponentCount(q) != 4 ||
+				    sceGxmProgramParameterGetArraySize(q) != 4)
+					ok = 0;
+				else
+					vp_idx = (int)sceGxmProgramParameterGetResourceIndex(q);
+			} else if (!strcmp(name, "LocalToWorld")) {
+				if (sceGxmProgramParameterGetType(q) != SCE_GXM_PARAMETER_TYPE_F32 || sceGxmProgramParameterGetComponentCount(q) != 4 ||
+				    sceGxmProgramParameterGetArraySize(q) != 4)
+					ok = 0;
+				else
+					lw_idx = (int)sceGxmProgramParameterGetResourceIndex(q);
 			}
 		}
-		const GLint loc = ok && mvp >= 0 ? glGetAttribLocation(cur_program, "Position") : -1;
-		if (loc >= 0 && loc < VERTEX_ATTRIBS_NUM && mvp < 0xffff) {
-			p->io_cull = 1;
-			p->io_pos_attr = (uint8_t)loc;
-			p->io_mvp_word = (uint16_t)mvp;
+		const GLint loc = ok && (mvp >= 0 || (vp_idx >= 0 && lw_idx >= 0)) ? glGetAttribLocation(cur_program, "Position") : -1;
+		if (loc >= 0 && loc < VERTEX_ATTRIBS_NUM) {
+			if (mvp >= 0 && mvp < 0xffff) {
+				p->io_cull = 1;
+				p->io_pos_attr = (uint8_t)loc;
+				p->io_mvp_word = (uint16_t)mvp;
+			} else if (vp_idx >= 0 && vp_idx < 0xffff && lw_idx >= 0 && lw_idx < 0xffff) {
+				p->io_cull = 2;
+				p->io_pos_attr = (uint8_t)loc;
+				p->io_vp_word = (uint16_t)vp_idx;
+				p->io_lw_word = (uint16_t)lw_idx;
+			}
 		}
 	}
-	if (p->io_cull != 1)
+	if (p->io_cull < 1)
 		return 0;
 	const uint8_t a = p->io_pos_attr;
 	if (!(cur_vao->vertex_attrib_state & (1 << a)) || !cur_vao->vertex_attrib_vbo[a])
@@ -6129,7 +6388,19 @@ int vgl_index_opt_transform(vgl_io_transform *t) {
 	t->offset = cur_vao->vertex_attrib_offsets[a];
 	t->stride = cur_vao->vertex_stream_config[a].stride;
 	t->components = c->componentCount;
-	t->mvp = (const float *)p->unif_vbuffer + p->io_mvp_word;
+	if (p->io_cull == 1) {
+		t->mvp = (const float *)p->unif_vbuffer + p->io_mvp_word;
+	} else {
+		static float io_combined_mvp[16];
+		const float *vp_m = (const float *)p->unif_vbuffer + p->io_vp_word;
+		const float *lw_m = (const float *)p->unif_vbuffer + p->io_lw_word;
+		for (int col = 0; col < 4; col++) {
+			const float l0 = lw_m[col * 4 + 0], l1 = lw_m[col * 4 + 1], l2 = lw_m[col * 4 + 2], l3 = lw_m[col * 4 + 3];
+			for (int row = 0; row < 4; row++)
+				io_combined_mvp[col * 4 + row] = vp_m[0 + row] * l0 + vp_m[4 + row] * l1 + vp_m[8 + row] * l2 + vp_m[12 + row] * l3;
+		}
+		t->mvp = io_combined_mvp;
+	}
 	return 1;
 }
 #endif

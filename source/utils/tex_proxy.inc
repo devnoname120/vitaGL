@@ -130,8 +130,8 @@ static inline uint32_t vgl_rgb565_avg_abgr(uint16_t c0, uint16_t c1, uint32_t a)
 	return (a << 24) | (b << 16) | (g << 8) | r;
 }
 
-/* Generate a linear dim x dim U8U8U8U8_ABGR proxy from a GXM-swizzled UBC1 (is_bc3=0)
- * or UBC3 (is_bc3=1) texture (width w, height h, power-of-two >= 8). */
+/* Generate a linear dim x dim U8U8U8U8_ABGR proxy from a GXM-swizzled UBC1 (is_bc3=0),
+ * UBC3 (is_bc3=1), or UBC2 (is_bc3=2) texture (width w, height h, power-of-two >= 8). */
 static void vgl_proxy_from_ubc(const void *src, uint32_t w, uint32_t h, int is_bc3, uint32_t *dst_linear, uint32_t dim) {
 	uint32_t bw = w >> 2;
 	uint32_t bh = h >> 2;
@@ -147,8 +147,16 @@ static void vgl_proxy_from_ubc(const void *src, uint32_t w, uint32_t h, int is_b
 			const uint8_t *blk = bytes + bidx * stride;
 			uint32_t a = 255u;
 			const uint8_t *cblk = blk;
-			if (is_bc3) {
+			if (is_bc3 == 1) {
 				a = ((uint32_t)blk[0] + (uint32_t)blk[1] + 1u) >> 1;
+				cblk = blk + 8;
+			} else if (is_bc3 == 2) {
+				uint32_t asum = 0u;
+				for (uint32_t i = 0; i < 8u; i++) {
+					uint8_t b = blk[i];
+					asum += (uint32_t)((b & 0x0Fu) * 17u) + (uint32_t)(((b >> 4) & 0x0Fu) * 17u);
+				}
+				a = (asum + 8u) >> 4;
 				cblk = blk + 8;
 			}
 			uint16_t c0 = (uint16_t)cblk[0] | ((uint16_t)cblk[1] << 8);

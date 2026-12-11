@@ -24,6 +24,9 @@ typedef int shd_fd_t;
 static inline shd_fd_t shd_io_open_rw(const char *path) {
 	return open(path, O_CREAT | O_RDWR, 0666);
 }
+static inline shd_fd_t shd_io_open_ro(const char *path) {
+	return open(path, O_RDONLY);
+}
 static inline void shd_io_close(shd_fd_t fd) {
 	if (fd >= 0) close(fd);
 }
@@ -67,6 +70,9 @@ static inline void shd_lock_init(void) {
 static inline shd_fd_t shd_io_open_rw(const char *path) {
 	return sceIoOpen(path, SCE_O_CREAT | SCE_O_RDWR, 0777);
 }
+static inline shd_fd_t shd_io_open_ro(const char *path) {
+	return sceIoOpen(path, SCE_O_RDONLY, 0);
+}
 static inline void shd_io_close(shd_fd_t fd) {
 	if (fd >= 0) sceIoClose(fd);
 }
@@ -94,19 +100,25 @@ static inline int shd_io_pwrite_all(shd_fd_t fd, const void *buf, uint32_t size,
 }
 #endif
 
-#define SHD_PACK_TABLE_SIZE 8192u /* 128 KiB BSS */
-#define SHD_PACK_MAX_USED   6144u /* Keep load factor <= 75% */
+#define SHD_PACK_TABLE_SIZE 32768u /* 512 KiB BSS */
+#define SHD_PACK_MAX_USED   24576u /* Keep load factor <= 75% */
 #define SHD_PACK_SIZE_BITS  20u
 #define SHD_PACK_SIZE_MASK  ((1ull << SHD_PACK_SIZE_BITS) - 1ull) /* Max 1 MiB - 1 per entry */
-#define SHD_PACK_MAX_OFFSET ((1ull << (64u - SHD_PACK_SIZE_BITS)) - 1ull)
+#define SHD_PACK_PREWARM_BIT (1ull << 63)
+#define SHD_PACK_WHERE_MASK  (~SHD_PACK_PREWARM_BIT)
+#define SHD_PACK_MAX_OFFSET ((1ull << (63u - SHD_PACK_SIZE_BITS)) - 1ull)
 
 typedef struct {
 	uint64_t hash;
-	uint64_t where; /* (offset << 20) | size; 0 = empty slot */
+	uint64_t where; /* (bit63: prewarm) | (offset << 20) | size; 0 = empty slot */
 } shd_pack_record;
 
 static shd_fd_t shd_pack_fd = SHD_FD_INVALID;
 static shd_fd_t shd_idx_fd = SHD_FD_INVALID;
+static shd_fd_t shd_prewarm_pack_fd = SHD_FD_INVALID;
+static uint64_t shd_prewarm_pack_size = 0;
+static uint8_t shd_prewarm_loaded = 0;
+static uint8_t shd_rw_opened = 0;
 static uint64_t shd_pack_size = 0;
 static uint64_t shd_idx_size = 0;
 static shd_pack_record shd_pack_table[SHD_PACK_TABLE_SIZE];
@@ -130,44 +142,20 @@ static shd_pack_record *shd_pack_find_unlocked(uint64_t hash, int for_insert) {
 static void shd_pack_close_unlocked(void) {
 	shd_io_close(shd_pack_fd);
 	shd_io_close(shd_idx_fd);
+	shd_io_close(shd_prewarm_pack_fd);
 	shd_pack_fd = SHD_FD_INVALID;
 	shd_idx_fd = SHD_FD_INVALID;
+	shd_prewarm_pack_fd = SHD_FD_INVALID;
+	shd_prewarm_pack_size = 0;
+	shd_prewarm_loaded = 0;
+	shd_rw_opened = 0;
 	shd_pack_size = 0;
 	shd_idx_size = 0;
 	shd_pack_used = 0;
 	memset(shd_pack_table, 0, sizeof(shd_pack_table));
 }
 
-static int shd_pack_open_unlocked(const char *dir) {
-	if (shd_pack_fd >= 0 && shd_idx_fd >= 0)
-		return 1;
-	if (shd_pack_unusable || !dir || !dir[0])
-		return 0;
-	shd_pack_unusable = 1;
-
-	char pak_path[300], idx_path[300];
-	snprintf(pak_path, sizeof(pak_path), "%s/shaders_v2.pak", dir);
-	snprintf(idx_path, sizeof(idx_path), "%s/shaders_v2.idx", dir);
-
-	shd_fd_t pak = shd_io_open_rw(pak_path);
-	shd_fd_t idx = shd_io_open_rw(idx_path);
-	if (pak < 0 || idx < 0) {
-		shd_io_close(pak);
-		shd_io_close(idx);
-		return 0;
-	}
-	int64_t psize = shd_io_size(pak);
-	int64_t isize = shd_io_size(idx);
-	if (psize < 0 || isize < 0) {
-		shd_io_close(pak);
-		shd_io_close(idx);
-		return 0;
-	}
-
-	memset(shd_pack_table, 0, sizeof(shd_pack_table));
-	shd_pack_used = 0;
-
-	/* Stream index in 4 KiB chunks; stop cleanly on any crash-truncated tail. */
+static void shd_pack_stream_idx_unlocked(shd_fd_t idx, int64_t isize, int64_t psize, uint64_t flag_bit, uint64_t *out_valid_idx, uint64_t *out_valid_pak) {
 	uint64_t valid_idx_bytes = 0;
 	uint64_t valid_pak_end = 0;
 	const uint64_t full_records = (uint64_t)isize / sizeof(shd_pack_record);
@@ -182,7 +170,7 @@ static int shd_pack_open_unlocked(const char *dir) {
 			break;
 		int truncated = 0;
 		for (uint32_t i = 0; i < batch; i++) {
-			uint64_t w = chunk[i].where;
+			uint64_t w = chunk[i].where & SHD_PACK_WHERE_MASK;
 			uint32_t sz = (uint32_t)(w & SHD_PACK_SIZE_MASK);
 			uint64_t off = w >> SHD_PACK_SIZE_BITS;
 			if (!w || sz == 0 || off + sz > (uint64_t)psize) {
@@ -194,11 +182,11 @@ static int shd_pack_open_unlocked(const char *dir) {
 				if (!slot->where) {
 					if (shd_pack_used < SHD_PACK_MAX_USED) {
 						slot->hash = chunk[i].hash;
-						slot->where = w;
+						slot->where = w | flag_bit;
 						shd_pack_used++;
 					}
 				} else {
-					slot->where = w;
+					slot->where = w | flag_bit;
 				}
 			}
 			if (off + sz > valid_pak_end)
@@ -209,11 +197,88 @@ static int shd_pack_open_unlocked(const char *dir) {
 			break;
 		pos += batch;
 	}
+	if (out_valid_idx) *out_valid_idx = valid_idx_bytes;
+	if (out_valid_pak) *out_valid_pak = valid_pak_end;
+}
+
+static void shd_pack_load_prewarm_unlocked(void) {
+	if (shd_prewarm_loaded)
+		return;
+	shd_prewarm_loaded = 1;
+#ifndef VGL_SHADER_PACK_HOST_TEST
+	static const char *const pak_paths[] = {
+		"host0:/loader/shaders_v2.pak",
+		"ux0:data/bioshock/loader/shaders_v2.pak",
+	};
+	static const char *const idx_paths[] = {
+		"host0:/loader/shaders_v2.idx",
+		"ux0:data/bioshock/loader/shaders_v2.idx",
+	};
+	for (unsigned i = 0; i < 2; i++) {
+		shd_fd_t pak = shd_io_open_ro(pak_paths[i]);
+		if (pak < 0)
+			continue;
+		shd_fd_t idx = shd_io_open_ro(idx_paths[i]);
+		if (idx < 0) {
+			shd_io_close(pak);
+			continue;
+		}
+		int64_t psize = shd_io_size(pak);
+		int64_t isize = shd_io_size(idx);
+		if (psize > 0 && isize > 0) {
+			uint64_t vp = 0, vi = 0;
+			shd_pack_stream_idx_unlocked(idx, isize, psize, SHD_PACK_PREWARM_BIT, &vi, &vp);
+			shd_io_close(idx);
+			if (vi > 0) {
+				shd_prewarm_pack_fd = pak;
+				shd_prewarm_pack_size = vp;
+				return;
+			}
+		} else {
+			shd_io_close(idx);
+		}
+		shd_io_close(pak);
+	}
+#endif
+}
+
+static int shd_pack_open_unlocked(const char *dir, int for_write) {
+	shd_pack_load_prewarm_unlocked();
+	if (!for_write && shd_prewarm_pack_fd >= 0 && !shd_rw_opened)
+		return 1;
+	if (shd_pack_fd >= 0 && shd_idx_fd >= 0)
+		return 1;
+	if (shd_pack_unusable || !dir || !dir[0])
+		return (!for_write && shd_prewarm_pack_fd >= 0) ? 1 : 0;
+	shd_pack_unusable = 1;
+
+	char pak_path[300], idx_path[300];
+	snprintf(pak_path, sizeof(pak_path), "%s/shaders_v2.pak", dir);
+	snprintf(idx_path, sizeof(idx_path), "%s/shaders_v2.idx", dir);
+
+	shd_fd_t pak = shd_io_open_rw(pak_path);
+	shd_fd_t idx = shd_io_open_rw(idx_path);
+	if (pak < 0 || idx < 0) {
+		shd_io_close(pak);
+		shd_io_close(idx);
+		return (!for_write && shd_prewarm_pack_fd >= 0) ? 1 : 0;
+	}
+	int64_t psize = shd_io_size(pak);
+	int64_t isize = shd_io_size(idx);
+	if (psize < 0 || isize < 0) {
+		shd_io_close(pak);
+		shd_io_close(idx);
+		return (!for_write && shd_prewarm_pack_fd >= 0) ? 1 : 0;
+	}
+
+	uint64_t valid_idx_bytes = 0, valid_pak_end = 0;
+	shd_pack_stream_idx_unlocked(idx, isize, psize, 0ull, &valid_idx_bytes, &valid_pak_end);
 
 	shd_pack_fd = pak;
 	shd_idx_fd = idx;
 	shd_pack_size = valid_pak_end;
 	shd_idx_size = valid_idx_bytes;
+	shd_rw_opened = 1;
 	shd_pack_unusable = 0;
 	return 1;
 }
@@ -221,7 +286,7 @@ static int shd_pack_open_unlocked(const char *dir) {
 static int shd_pack_open(const char *dir) {
 	shd_lock_init();
 	shd_lock();
-	int ok = shd_pack_open_unlocked(dir);
+	int ok = shd_pack_open_unlocked(dir, 0);
 	shd_unlock();
 	return ok;
 }
@@ -230,11 +295,12 @@ static __attribute__((unused)) int shd_pack_lookup(const char *dir, uint64_t has
 	shd_lock_init();
 	shd_lock();
 	int found = 0;
-	if (shd_pack_open_unlocked(dir)) {
+	if (shd_pack_open_unlocked(dir, 0)) {
 		shd_pack_record *r = shd_pack_find_unlocked(hash, 0);
 		if (r && r->where) {
-			if (out_offset) *out_offset = r->where >> SHD_PACK_SIZE_BITS;
-			if (out_size) *out_size = (uint32_t)(r->where & SHD_PACK_SIZE_MASK);
+			uint64_t w = r->where & SHD_PACK_WHERE_MASK;
+			if (out_offset) *out_offset = w >> SHD_PACK_SIZE_BITS;
+			if (out_size) *out_size = (uint32_t)(w & SHD_PACK_SIZE_MASK);
 			found = 1;
 		}
 	}
@@ -250,12 +316,17 @@ static int shd_pack_read_alloc(const char *dir, uint64_t hash, void **out_buf, s
 
 	shd_lock_init();
 	shd_lock();
-	if (shd_pack_open_unlocked(dir)) {
+	if (shd_pack_open_unlocked(dir, 0)) {
 		shd_pack_record *r = shd_pack_find_unlocked(hash, 0);
+		if ((!r || !r->where) && !shd_rw_opened && dir && dir[0]) {
+			if (shd_pack_open_unlocked(dir, 1))
+				r = shd_pack_find_unlocked(hash, 0);
+		}
 		if (r && r->where) {
-			off = r->where >> SHD_PACK_SIZE_BITS;
-			sz = (uint32_t)(r->where & SHD_PACK_SIZE_MASK);
-			fd = shd_pack_fd;
+			uint64_t w = r->where & SHD_PACK_WHERE_MASK;
+			off = w >> SHD_PACK_SIZE_BITS;
+			sz = (uint32_t)(w & SHD_PACK_SIZE_MASK);
+			fd = (r->where & SHD_PACK_PREWARM_BIT) ? shd_prewarm_pack_fd : shd_pack_fd;
 		}
 	}
 	shd_unlock();
@@ -281,7 +352,7 @@ static __attribute__((unused)) uint64_t shd_pack_lookup_where(const char *dir, u
 	shd_lock_init();
 	shd_lock();
 	uint64_t where = 0;
-	if (shd_pack_open_unlocked(dir)) {
+	if (shd_pack_open_unlocked(dir, 0)) {
 		shd_pack_record *r = shd_pack_find_unlocked(hash, 0);
 		if (r && r->where)
 			where = r->where;
@@ -293,9 +364,20 @@ static __attribute__((unused)) uint64_t shd_pack_lookup_where(const char *dir, u
 static int shd_pack_alias_unlocked(uint64_t alias_hash, uint64_t where) {
 	if (!alias_hash || !where)
 		return 0;
+	if (where & SHD_PACK_PREWARM_BIT) {
+		shd_pack_record *slot = shd_pack_find_unlocked(alias_hash, 1);
+		if (!slot)
+			return 0;
+		if (!slot->where && shd_pack_used < SHD_PACK_MAX_USED) {
+			slot->hash = alias_hash;
+			slot->where = where;
+			shd_pack_used++;
+		}
+		return 1;
+	}
 	uint32_t sz = (uint32_t)(where & SHD_PACK_SIZE_MASK);
 	uint64_t off = where >> SHD_PACK_SIZE_BITS;
-	if (sz == 0 || off + sz > shd_pack_size)
+	if (sz == 0 || off + sz > shd_pack_size || shd_idx_fd < 0)
 		return 0;
 	shd_pack_record *slot = shd_pack_find_unlocked(alias_hash, 1);
 	if (!slot)
@@ -323,7 +405,7 @@ static __attribute__((unused)) int shd_pack_alias(const char *dir, uint64_t alia
 	shd_lock_init();
 	shd_lock();
 	int ok = 0;
-	if (shd_pack_open_unlocked(dir))
+	if (shd_pack_open_unlocked(dir, (where & SHD_PACK_PREWARM_BIT) ? 0 : 1))
 		ok = shd_pack_alias_unlocked(alias_hash, where);
 	shd_unlock();
 	return ok;
@@ -334,7 +416,7 @@ static int shd_pack_append_with_alias(const char *dir, uint64_t hash, uint64_t a
 		return 0;
 	shd_lock_init();
 	shd_lock();
-	if (!shd_pack_open_unlocked(dir)) {
+	if (!shd_pack_open_unlocked(dir, 1)) {
 		shd_unlock();
 		return 0;
 	}

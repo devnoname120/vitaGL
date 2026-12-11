@@ -234,6 +234,7 @@ static tm_block_t *heap_blk_new(void) {
 #define VGL_GROW_STEP (2 * 1024 * 1024)
 #define VGL_GROW_MAX_EXTENTS_OR_0 VGL_GROW_MAX_EXTENTS
 static uintptr_t grow_base[VGL_GROW_MAX_EXTENTS], grow_end[VGL_GROW_MAX_EXTENTS];
+static unsigned grow_active_extents = 0;
 static int grow_count = 0;
 #ifndef HAVE_SINGLE_THREADED_GC
 static SceKernelLwMutexWork grow_mutex;
@@ -249,7 +250,7 @@ uint32_t vgl_grow_cdram_floor = 0; // VGL_MEM_BUDGET holds only evictable 2D tex
 // Bounds of the memory a block of this type at this address may merge within
 static inline __attribute__((always_inline)) void heap_bounds(vglMemType type, uintptr_t addr, uintptr_t *lo, uintptr_t *hi) {
 #ifdef HAVE_GROW_POOL
-	if (type == VGL_MEM_BUDGET) {
+	if (type == VGL_MEM_BUDGET && __atomic_load_n(&grow_active_extents, __ATOMIC_ACQUIRE) != 0u) {
 		for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
 			uintptr_t g_end = __atomic_load_n(&grow_end[i], __ATOMIC_ACQUIRE);
 			if (g_end && addr >= grow_base[i] && addr < g_end) {
@@ -903,6 +904,7 @@ uint32_t vgl_mem_shrink(void) {
 		heap_blk_release(b);
 		void *base = (void *)grow_base[i];
 		__atomic_store_n(&grow_end[i], (uintptr_t)0, __ATOMIC_RELEASE);
+		__atomic_sub_fetch(&grow_active_extents, 1u, __ATOMIC_RELEASE);
 		grow_base[i] = 0;
 		grow_count--;
 		free_bases[free_count] = base;
@@ -926,7 +928,7 @@ uint32_t vgl_mem_shrink(void) {
 	return freed;
 }
 
-GLboolean vgl_mem_grow(size_t size) {
+GLboolean vgl_mem_grow_with_floor(size_t size, uint32_t user_floor) {
 	GLboolean res = GL_FALSE;
 	tm_lock_mutex(&grow_mutex)
 	int slot = -1;
@@ -973,7 +975,7 @@ GLboolean vgl_mem_grow(size_t size) {
 			}
 			if (blk < 0 && info.size_user > 0) {
 				if (block_size > VGL_GROW_STEP) {
-					if ((uint32_t)info.size_user >= block_size + vgl_grow_user_floor)
+					if ((uint32_t)info.size_user >= block_size + user_floor)
 						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
 				} else {
 					for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
@@ -982,7 +984,7 @@ GLboolean vgl_mem_grow(size_t size) {
 							continue;
 						if (step < min_block)
 							break;
-						if ((uint32_t)info.size_user < step + vgl_grow_user_floor)
+						if ((uint32_t)info.size_user < step + user_floor)
 							continue;
 						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, step, NULL);
 						if (blk >= 0) {
@@ -1002,6 +1004,7 @@ GLboolean vgl_mem_grow(size_t size) {
 			tm_lock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
 			grow_base[slot] = (uintptr_t)base;
 			__atomic_store_n(&grow_end[slot], (uintptr_t)base + alloc_size, __ATOMIC_RELEASE);
+			__atomic_add_fetch(&grow_active_extents, 1u, __ATOMIC_RELEASE);
 			grow_count++;
 			heap_extend(VGL_MEM_BUDGET, base, alloc_size);
 			tm_unlock_mutex(&tm_mutexes[VGL_MEM_BUDGET])
@@ -1012,6 +1015,10 @@ GLboolean vgl_mem_grow(size_t size) {
 	}
 	tm_unlock_mutex(&grow_mutex)
 	return res;
+}
+
+GLboolean vgl_mem_grow(size_t size) {
+	return vgl_mem_grow_with_floor(size, vgl_grow_user_floor);
 }
 #endif
 
@@ -1064,15 +1071,17 @@ vglMemType vgl_mem_get_type_by_addr(void *addr) {
 #endif
 	else if (addr >= mempool_addr[VGL_MEM_BUDGET] && addr < mempool_end[VGL_MEM_BUDGET])
 		return VGL_MEM_BUDGET;
-#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
-		uintptr_t g_end = __atomic_load_n(&grow_end[i], __ATOMIC_ACQUIRE);
-		if (g_end && (uintptr_t)addr >= grow_base[i] && (uintptr_t)addr < g_end)
-			return VGL_MEM_BUDGET;
-	}
-#endif
 	if (addr >= mempool_addr[VGL_MEM_EXTERNAL] && addr < mempool_end[VGL_MEM_EXTERNAL])
 		return VGL_MEM_EXTERNAL;
+#if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (__atomic_load_n(&grow_active_extents, __ATOMIC_ACQUIRE) != 0u) {
+		for (int i = 0; i < VGL_GROW_MAX_EXTENTS; i++) {
+			uintptr_t g_end = __atomic_load_n(&grow_end[i], __ATOMIC_ACQUIRE);
+			if (g_end && (uintptr_t)addr >= grow_base[i] && (uintptr_t)addr < g_end)
+				return VGL_MEM_BUDGET;
+		}
+	}
+#endif
 #ifdef PHYCONT_ON_DEMAND
 	return VGL_MEM_PHYCONT;
 #else

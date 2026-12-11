@@ -255,14 +255,27 @@ inline __attribute__((always_inline)) void update_alpha_test_settings() {
 
 void update_scissor_test() {
 	const float scissor_depth = 1.0f;
+	extern unsigned ml_experiment_knobs2 __attribute__((weak));
+	const GLboolean bypass_scissor_fix = (&ml_experiment_knobs2 && (__atomic_load_n(&ml_experiment_knobs2, __ATOMIC_RELAXED) & 0x00100000u)) ? GL_TRUE : GL_FALSE;
 
 	// Setting current vertex program to clear screen one and fragment program to scissor test one
+	vgl_reset_gxm_state_cache();
 	sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
 	sceGxmSetFragmentProgram(gxm_context, scissor_test_fragment_program);
 
 	// Invalidating viewport and culling
 	invalidate_viewport();
 	sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_NONE);
+	if (!bypass_scissor_fix) {
+		invalidate_depth_test();
+		change_depth_write(SCE_GXM_DEPTH_WRITE_DISABLED);
+		sceGxmSetFrontDepthBias(gxm_context, 0, 0);
+		sceGxmSetBackDepthBias(gxm_context, 0, 0);
+		sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+		sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+		sceGxmSetFrontFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+		sceGxmSetBackFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+	}
 	
 	uint32_t active_w, active_h;
 	if (is_rendering_display) {
@@ -348,6 +361,13 @@ void update_scissor_test() {
 	sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
 
 	// Restoring viewport and culling
+	if (!bypass_scissor_fix) {
+		validate_depth_test();
+		change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+		sceGxmSetFrontPolygonMode(gxm_context, polygon_mode_front);
+		sceGxmSetBackPolygonMode(gxm_context, polygon_mode_back);
+		update_polygon_offset();
+	}
 	validate_viewport();
 	change_cull_mode();
 
