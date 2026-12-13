@@ -161,6 +161,7 @@ char vgl_file_cache_path[256];
 		vgl_fast_memcpy(buffer, p->unif_vbuffer, p->vshader->unif_buf_size); \
 		dirty_shader_vert_unifs = GL_FALSE; \
 	} \
+	update_lightmap_mask(p); \
 	if (p->frag_uniforms && dirty_shader_frag_unifs) { \
 		void *buffer = vglReserveFragmentUniformBuffer(p->fshader->unif_buf_size); \
 		vgl_fast_memcpy(buffer, p->unif_fbuffer, p->fshader->unif_buf_size); \
@@ -218,6 +219,7 @@ char vgl_file_cache_path[256];
 		vgl_fast_memcpy(buffer, p->unif_vbuffer, p->vshader->unif_buf_size); \
 		dirty_shader_vert_unifs = GL_FALSE; \
 	} \
+	update_lightmap_mask(p); \
 	if (p->frag_uniforms && dirty_shader_frag_unifs) { \
 		void *buffer = vglReserveFragmentUniformBuffer(p->fshader->unif_buf_size); \
 		vgl_fast_memcpy(buffer, p->unif_fbuffer, p->fshader->unif_buf_size); \
@@ -593,6 +595,8 @@ typedef struct {
 	uint16_t io_lw_word;
 #endif
 #ifdef HAVE_BIOSHOCK_RENDERER
+	int16_t mask_word; // mlEmptyMask in the default fragment uniform buffer, or -1
+	uint8_t mask_slot; // TextureDetail resource index
 	uint8_t validation; // Result of glValidateProgram (PROG_NOT_VALIDATED, PROG_VALIDATED, PROG_UBO_MISSING)
 	shader *public_vshader; // Attached shaders while vshader and fshader are a substituted pair (coordinate_pair_binary.inc)
 	shader *public_fshader;
@@ -605,6 +609,70 @@ typedef struct {
 	void *async_fshadow;
 #endif
 } program;
+
+#ifdef HAVE_BIOSHOCK_RENDERER
+/* Only the lightmap shader rewritten by ml_aggregate_shader_source has
+ * this private input. Resolve both offsets after linking, including
+ * links from the shader pack. Sampler slots vary between materials. */
+static void link_lightmap_mask(program *p) {
+	p->mask_word = -1;
+	const SceGxmProgram *frag = p->fshader->prog;
+	if (!frag || !p->unif_fbuffer)
+		return;
+
+	const SceGxmProgramParameter *flag = sceGxmProgramFindParameterByName(frag, "mlEmptyMask");
+	if (!flag || sceGxmProgramParameterGetCategory(flag) != SCE_GXM_PARAMETER_CATEGORY_UNIFORM ||
+	    sceGxmProgramParameterGetContainerIndex(flag) != UBOS_NUM ||
+	    sceGxmProgramParameterGetType(flag) != SCE_GXM_PARAMETER_TYPE_F32 ||
+	    sceGxmProgramParameterGetComponentCount(flag) != 1 || sceGxmProgramParameterGetArraySize(flag) != 1)
+		return;
+	const SceGxmProgramParameter *tex = sceGxmProgramFindParameterByName(frag, "TextureDetail");
+	if (!tex || sceGxmProgramParameterGetCategory(tex) != SCE_GXM_PARAMETER_CATEGORY_SAMPLER)
+		return;
+	const unsigned word = sceGxmProgramParameterGetResourceIndex(flag);
+	const unsigned slot = sceGxmProgramParameterGetResourceIndex(tex);
+	if (word >= p->fshader->unif_buf_size / 4 || word > 32767 || slot >= TEXTURE_IMAGE_UNITS_NUM)
+		return;
+	p->mask_word = (int16_t)word;
+	p->mask_slot = (uint8_t)slot;
+}
+
+static inline GLboolean empty_lightmap_mask(const program *p) {
+	const unsigned slot = p->mask_slot;
+	if (slot >= p->max_frag_texunit_idx || !p->frag_texunits[slot] || !(gxm_state_ftex_valid & (1u << slot)))
+		return GL_FALSE;
+
+	/* Check the descriptor actually bound to GXM. This exact 1x1 linear
+	 * U8U8U8U8 placeholder has one mip and no channel constants. Proxies
+	 * and unresolved restores invalidate the cached binding. */
+	uint32_t words[4];
+	__builtin_memcpy(words, &gxm_state_ftex[slot], sizeof(words));
+	if (words[0] != 0x03e01490u || words[1] != 0x6c000000u || words[3] != 0x80000000u)
+		return GL_FALSE;
+	const texture *tex = gxm_state_ftex_ptr[slot];
+	if (!tex || tex->status != TEX_VALID || !tex->data || (uintptr_t)tex->data != words[2] ||
+	    tex->ref_counter || tex->dirty)
+		return GL_FALSE;
+	uint32_t pixel;
+	__builtin_memcpy(&pixel, tex->data, sizeof(pixel));
+	return pixel == 0;
+}
+
+static inline void update_lightmap_mask(program *p) {
+	if (p->mask_word < 0 || !p->unif_fbuffer)
+		return;
+	/* A texture change alone can require a new uniform upload. */
+	float *flag = (float *)p->unif_fbuffer + p->mask_word;
+	const float value = empty_lightmap_mask(p) ? 1.0f : 0.0f;
+	if (*flag != value) {
+		*flag = value;
+		dirty_shader_frag_unifs = GL_TRUE;
+	}
+}
+#else
+#define update_lightmap_mask(p) ((void)0)
+#endif
+
 #ifdef HAVE_POW1_VARIANT
 static SceGxmFragmentProgram *pow1_variant_fprog(program *p, GLboolean is_fbo_float);
 #endif
@@ -3087,6 +3155,9 @@ static GLboolean shd_async_finalize_program(program *p) {
 		p->unif_vbuffer = vglCalloc(1, p->vshader->unif_buf_size);
 	if (p->fshader->unif_buf_size)
 		p->unif_fbuffer = vglCalloc(1, p->fshader->unif_buf_size);
+#ifdef HAVE_BIOSHOCK_RENDERER
+	link_lightmap_mask(p);
+#endif
 
 	for (uint32_t i = 0; i < TEXTURE_IMAGE_UNITS_NUM; i++) {
 		p->frag_texunits[i] = NULL;
@@ -3265,6 +3336,16 @@ static GLboolean shd_pack_try_load_stage(uint64_t hash, shader *s, GLboolean loa
 	if (!shd_pack_read_alloc(vgl_shader_cache_path, hash, &buf, &sz))
 		return GL_FALSE;
 	GLboolean ok = validate_and_unserialize_shader(buf, sz, s, load_bindings);
+#ifdef HAVE_BIOSHOCK_RENDERER
+	/* A raw miss can still hit a prewarmed stage after preprocessing.
+	 * Its offset belongs to the read-only pack, so the usual alias lives
+	 * only until exit. Cache the validated bytes under the raw key in
+	 * the writable pack. A failed write still leaves the shader usable. */
+	if (ok && s->raw_hash && hash == s->stage_hash && hash != s->raw_hash &&
+	    (shd_pack_lookup_where(vgl_shader_cache_path, hash) & SHD_PACK_PREWARM_BIT) &&
+	    !shd_pack_lookup_where(vgl_shader_cache_path, s->raw_hash))
+		shd_pack_append(vgl_shader_cache_path, s->raw_hash, buf, (uint32_t)sz);
+#endif
 	vgl_free(buf);
 #ifdef HAVE_POW1_VARIANT
 	if (ok && s->type == GL_FRAGMENT_SHADER && s->variant_state == 0) {
@@ -3749,6 +3830,7 @@ GLuint glCreateProgram(void) {
 			progs[i].env_word = -2;
 #endif
 #ifdef HAVE_BIOSHOCK_RENDERER
+			progs[i].mask_word = -1;
 			progs[i].validation = PROG_NOT_VALIDATED;
 			progs[i].public_vshader = NULL;
 			progs[i].public_fshader = NULL;
@@ -4476,6 +4558,9 @@ void glLinkProgram(GLuint progr) {
 	if (p->fshader->unif_buf_size) {
 		p->unif_fbuffer = vglCalloc(1, p->fshader->unif_buf_size);
 	}
+#ifdef HAVE_BIOSHOCK_RENDERER
+	link_lightmap_mask(p);
+#endif
 #ifdef HAVE_LINK_TRACE
 	sceClibPrintf("VGL_LINK uniform_buffers_end program=%u vertex=%u fragment=%u\n",
 		(unsigned)progr, (unsigned)p->vshader->unif_buf_size, (unsigned)p->fshader->unif_buf_size);

@@ -469,6 +469,7 @@ typedef struct {
 } tex_wb_entry;
 static tex_wb_entry tex_wb_q[TEX_WB_CAP];
 static volatile uint32_t tex_wb_head = 0, tex_wb_tail = 0, tex_wb_bytes = 0;
+static uint32_t tex_wb_stalled = 0;
 
 static SceKernelLwMutexWork tex_wb_mutex, tex_io_mutex;
 static uint32_t tex_wb_mutex_state = 0, tex_io_mutex_state = 0;
@@ -507,7 +508,8 @@ static void tex_cache_append_index_locked(tex_cache_record rec);
 static void tex_wb_flush_index_worker(void);
 
 static GLboolean tex_wb_has_pending(void) {
-	return __atomic_load_n(&tex_wb_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&tex_wb_tail, __ATOMIC_RELAXED);
+	return !__atomic_load_n(&tex_wb_stalled, __ATOMIC_ACQUIRE) &&
+		__atomic_load_n(&tex_wb_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&tex_wb_tail, __ATOMIC_RELAXED);
 }
 
 static GLboolean tex_wb_try_read(uint64_t where, uint8_t *dst, uint32_t orig_size) {
@@ -538,10 +540,15 @@ static void tex_wb_drain_one_worker(void) {
 	tex_wb_unlock();
 
 	tex_io_lock();
-	if (tex_cache_pack >= 0 && e.buf && e.total > 0) {
-		sceIoPwrite(tex_cache_pack, e.buf, e.total, (SceOff)e.off);
-		tex_cache_append_index_locked(e.rec);
+	if (tex_cache_pack < 0 || !e.buf || !e.total ||
+		sceIoPwrite(tex_cache_pack, e.buf, e.total, (SceOff)e.off) != (int)e.total) {
+		// Eviction already freed the original allocation. Keep the bounded queue
+		// readable via tex_wb_try_read until exit, without spinning on a full card.
+		__atomic_store_n(&tex_wb_stalled, 1u, __ATOMIC_RELEASE);
+		tex_io_unlock();
+		return;
 	}
+	tex_cache_append_index_locked(e.rec);
 	tex_io_unlock();
 
 	tex_wb_lock();
@@ -1007,7 +1014,8 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 				free(raw_buf);
 				return r->where;
 			}
-			if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + total > TEX_CACHE_PACK_LIMIT) {
+			if (__atomic_load_n(&tex_wb_stalled, __ATOMIC_ACQUIRE) ||
+				tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + total > TEX_CACHE_PACK_LIMIT) {
 				free(raw_buf);
 				return 0;
 			}
@@ -1015,10 +1023,6 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 			vgl_fast_memcpy(raw_buf, &hdr, sizeof(hdr));
 			uint64_t off = tex_cache_pack_size;
 			tex_cache_record record = {hash, (off << 24) | size};
-			*r = record;
-			tex_cache_table_used++;
-			tex_cache_pack_size += (uint64_t)((total + 15u) & ~15u);
-			vgl_tex_cache_writes++;
 			tex_async_ensure_worker();
 			tex_wb_lock();
 			if (async_thread >= 0 && (tex_wb_head - tex_wb_tail) < TEX_WB_CAP && (tex_wb_bytes + total) <= TEX_WB_MAX_BYTES) {
@@ -1029,16 +1033,22 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 				tex_wb_unlock();
 				if (async_sema >= 0 && __atomic_exchange_n(&async_sema_pending, 1u, __ATOMIC_SEQ_CST) == 0u)
 					sceKernelSignalSema(async_sema, 1);
-				return record.where;
+			} else {
+				tex_wb_unlock();
+				tex_io_lock();
+				int ok = (sceIoPwrite(tex_cache_pack, raw_buf, total, (SceOff)off) == (int)total);
+				if (ok)
+					tex_cache_append_index_locked(record);
+				tex_io_unlock();
+				free(raw_buf);
+				if (!ok)
+					return 0;
 			}
-			tex_wb_unlock();
-			tex_io_lock();
-			int ok = (sceIoPwrite(tex_cache_pack, raw_buf, total, (SceOff)off) == (int)total);
-			if (ok)
-				tex_cache_append_index_locked(record);
-			tex_io_unlock();
-			free(raw_buf);
-			return ok ? record.where : 0;
+			*r = record;
+			tex_cache_table_used++;
+			tex_cache_pack_size += (uint64_t)((total + 15u) & ~15u);
+			vgl_tex_cache_writes++;
+			return record.where;
 		}
 	}
 	uint64_t hash = XXH3_64bits(data, size);
@@ -1047,7 +1057,8 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 		return 0;
 	if (r->where)
 		return r->where;
-	if (tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size + sizeof(tex_pack_hdr) > TEX_CACHE_PACK_LIMIT)
+	if (__atomic_load_n(&tex_wb_stalled, __ATOMIC_ACQUIRE) ||
+		tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size + sizeof(tex_pack_hdr) > TEX_CACHE_PACK_LIMIT)
 		return 0;
 	tex_pack_hdr hdr = {TEX_PACK_MAGIC_RAW, size};
 	uint8_t *staged = NULL;
@@ -1143,9 +1154,9 @@ static GLboolean tex_cache_eligible(texture *tex, int pass) {
 	return GL_TRUE;
 }
 
-// Writes the whole allocation (every mip level, whatever the format) unless a file with
-// this content exists already, then frees it. Returns the bytes freed
-static uint32_t tex_cache_evict_one(texture *tex) {
+// Cache every mip level before releasing the texture. On success return
+// the allocation size. A restore can take the exact block instead of freeing it.
+static uint32_t tex_cache_evict_block(texture *tex, GLboolean reuse) {
 	vgl_transfer_wait();
 	uint32_t size = vgl_malloc_usable_size(tex->data);
 	if (size < TEX_CACHE_MIN_SIZE)
@@ -1164,7 +1175,8 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	SceGxmTextureFormat proxy_fmt = 0;
 	GLboolean want_proxy = tex_extract_proxy_pixels(tex, proxy_tmp, &proxy_dim, &proxy_fmt);
 	// Never drawn, or not for more frames than the purge delay: no queued draw reads it
-	vgl_free(tex->data);
+	if (!reuse)
+		vgl_free(tex->data);
 	tex->data = (void *)1;
 	GLboolean has_proxy = want_proxy && tex_commit_proxy(tex, proxy_tmp, proxy_dim, proxy_fmt);
 	{
@@ -1189,6 +1201,10 @@ static uint32_t tex_cache_evict_one(texture *tex) {
 	vgl_tex_cache_evictions++;
 	vgl_tex_cache_evicted_kib += size >> 10;
 	return size;
+}
+
+static uint32_t tex_cache_evict_one(texture *tex) {
+	return tex_cache_evict_block(tex, GL_FALSE);
 }
 
 static uint32_t tex_cache_empty_frame = UINT32_MAX, tex_cache_empty_seq = UINT32_MAX;
@@ -1960,6 +1976,28 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 	return res;
 }
 
+#if defined(HAVE_BIOSHOCK_RENDERER) && defined(HAVE_TEX_CACHE) && defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+// The window search allows 4 KiB for alignment. A single cold allocation
+// that already has the required size and alignment needs no such margin.
+// Keep its storage only after the cache has taken ownership of its contents.
+static void *tex_reuse_for_restore(size_t alignment, size_t size) {
+	if (tex_cache_idle || size < TEX_CACHE_MIN_SIZE)
+		return NULL;
+	for (texture *tex = vgl_uncached_tex_head; tex; tex = tex->next) {
+		if (tex->last_frame != OBJ_NOT_USED || ((uintptr_t)tex->data & (alignment - 1u)))
+			continue;
+		if (!tex_cache_eligible(tex, 0) || vgl_mem_block_usable(tex->data) != size)
+			continue;
+		vglMemType type = vgl_mem_get_type_by_addr(tex->data);
+		if (type != VGL_MEM_BUDGET && type != VGL_MEM_PHYCONT)
+			continue;
+		void *data = tex->data;
+		return tex_cache_evict_block(tex, GL_TRUE) ? data : NULL;
+	}
+	return NULL;
+}
+#endif
+
 static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t size, GLboolean is_ui_tex) {
 #if defined(HAVE_TEX_CACHE) && defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
 	void *res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
@@ -2007,6 +2045,10 @@ static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t siz
 		if (res)
 			return res;
 	}
+#ifdef HAVE_BIOSHOCK_RENDERER
+	if (!is_ui_tex)
+		return tex_reuse_for_restore(alignment, size);
+#endif
 #endif
 	return NULL;
 #else
@@ -2215,6 +2257,21 @@ void gpu_alloc_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, 
 	}
 }
 
+// heap_alloc_top includes trailing alignment bytes in the usable size.
+// Eviction hashes that whole block. Clear only the tail of a fresh upload
+// allocation so the same texture does not generate a new key on each load.
+static inline void *tex_alloc_upload(size_t size) {
+	void *data = gpu_alloc_mapped_for_evictable_tex(size);
+#if defined(HAVE_BIOSHOCK_RENDERER) && defined(HAVE_TEX_CACHE) && defined(HAVE_CUSTOM_HEAP)
+	if (data && size >= TEX_CACHE_MIN_SIZE) {
+		size_t usable = vgl_mem_block_usable(data);
+		if (usable > size)
+			memset((uint8_t *)data + size, 0, usable - size);
+	}
+#endif
+	return data;
+}
+
 void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const void *data, texture *tex, uint8_t src_bpp, uint32_t (*read_cb)(void *), void (*write_cb)(void *, uint32_t), GLboolean fast_store) {
 	// If there's already a texture in passed texture object we first dealloc it
 	if (tex->status == TEX_VALID) {
@@ -2228,7 +2285,7 @@ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const
 	const int aligned_w = VGL_ALIGN(w, 8);
 	const int tex_size = aligned_w * h * bpp;
 	GLboolean can_grow = (data != NULL && (format & 0x9F000000U) != SCE_GXM_TEXTURE_BASE_FORMAT_P8);
-	void *texture_data = can_grow ? gpu_alloc_mapped_for_evictable_tex(tex_size) : gpu_alloc_mapped_for_gpu(tex_size);
+	void *texture_data = can_grow ? tex_alloc_upload(tex_size) : gpu_alloc_mapped_for_gpu(tex_size);
 
 	if (texture_data) {
 		// Initializing texture data buffer
@@ -2537,7 +2594,7 @@ void gpu_alloc_preswizzled_mipchain(uint32_t w, uint32_t h, uint32_t num_mips, S
 	if (!total_size || total_size != expected_size)
 		return;
 
-	void *texture_data = gpu_alloc_mapped_for_evictable_tex(total_size);
+	void *texture_data = tex_alloc_upload(total_size);
 	if (!texture_data)
 		return;
 
@@ -2607,7 +2664,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 			texture_data = vgl_realloc(tex->data, tex_size);
 			if (!texture_data) {
 				// Reallocation in the same mspace failed, try manually.
-				texture_data = gpu_alloc_mapped_for_evictable_tex(tex_size);
+				texture_data = tex_alloc_upload(tex_size);
 				if (!texture_data)
 					return;
 				const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
@@ -2622,7 +2679,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 		mip_count = mip_level;
 		tex_width = w;
 		tex_height = h;
-		texture_data = gpu_alloc_mapped_for_evictable_tex(tex_size);
+		texture_data = tex_alloc_upload(tex_size);
 	}
 
 	// Initializing texture data buffer
@@ -2776,7 +2833,7 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
 		void *texture_data = count <= 0 ? vgl_realloc(tex->data, size) : tex->data;
 		if (count <= 0 && !texture_data) {
 			// Reallocation in the same mspace failed, try manually.
-			texture_data = gpu_alloc_mapped_for_evictable_tex(size);
+			texture_data = tex_alloc_upload(size);
 			if (!texture_data)
 				return;
 			vgl_memcpy(texture_data, tex->data, VGL_ALIGN(orig_w, 8) * orig_h * bpp);
