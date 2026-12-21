@@ -372,6 +372,8 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, count)
 	}
 #endif
+	if (count <= 0)
+		return;
 
 	SceGxmPrimitiveType gxm_p;
 	gl_primitive_to_gxm(mode, gxm_p, count);
@@ -402,6 +404,13 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
 	if (gpu_buf && mode == GL_TRIANGLES && type == GL_UNSIGNED_SHORT && type != GL_UNSIGNED_BYTE)
 		src = (uint16_t *)vgl_index_opt_lookup(gpu_buf, (uint32_t)gl_indices, count, src);
 #endif
+#ifdef HAVE_CLUSTER_CULL
+	if (vgl_index_opt_runs == 0) {
+		vgl_index_opt_runs = -1;
+		restore_polygon_mode(gxm_p);
+		return;
+	}
+#endif
 	
 	if (cur_program != 0)
 		is_draw_legal = _glDrawElements_CustomShadersIMPL(src, count, 0, 0, type != GL_UNSIGNED_INT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
@@ -420,7 +429,6 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
 				if (vgl_index_opt_runs >= 0) {
 					for (int32_t r = 0; r < vgl_index_opt_runs; r++)
 						sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr + vgl_index_opt_run[r][0], vgl_index_opt_run[r][1]);
-					vgl_index_opt_runs = -1;
 				} else
 #endif
 				sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
@@ -435,6 +443,9 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
 				sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
 		}
 	}
+#ifdef HAVE_CLUSTER_CULL
+	vgl_index_opt_runs = -1;
+#endif
 	restore_polygon_mode(gxm_p);
 }
 
@@ -450,6 +461,8 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLv
 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, count)
 	}
 #endif
+	if (count <= 0)
+		return;
 
 	SceGxmPrimitiveType gxm_p;
 	gl_primitive_to_gxm(mode, gxm_p, count);
@@ -501,6 +514,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 		SET_GL_ERROR(GL_INVALID_VALUE)
 	}
 #endif
+	if (count <= 0)
+		return;
 
 	SceGxmPrimitiveType gxm_p;
 	gl_primitive_to_gxm(mode, gxm_p, count);

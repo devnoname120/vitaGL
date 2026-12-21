@@ -170,12 +170,12 @@ float *legacy_pool_end = NULL; // Address of the end of the GL1 immediate draw p
 #endif
 uint32_t vgl_framecount = 0; // Current frame number since application started
 
-void *frame_purge_list[FRAME_PURGE_FREQ][FRAME_PURGE_LIST_SIZE]; // Purge list for internal elements
-void *frame_rt_purge_list[FRAME_PURGE_FREQ][FRAME_PURGE_RENDERTARGETS_LIST_SIZE]; // Purge list for rendertargets
+void *frame_purge_list[FRAME_PURGE_SLOTS][FRAME_PURGE_LIST_SIZE]; // Purge list for internal elements
+void *frame_rt_purge_list[FRAME_PURGE_SLOTS][FRAME_PURGE_RENDERTARGETS_LIST_SIZE]; // Purge list for rendertargets
 int frame_purge_idx = 0; // Index for currently populatable purge list
 int frame_elem_purge_idx = 0; // Index for currently populatable purge list element
 int frame_rt_purge_idx = 0; // Index for currently populatable purge list rendertarget
-static int frame_purge_clean_idx = 1;
+static int frame_purge_clean_idx = 2;
 SceUID gc_mutex[2];
 static int gc_thread_priority = 0x10000100;
 static int gc_thread_affinity = 0;
@@ -355,6 +355,7 @@ int garbage_collector(unsigned int args, void *arg) {
 	for (;;) {
 		// Waiting for garbage collection request
 		sceKernelWaitSema(gc_mutex[0], 1, NULL);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 #endif
 		// Purging all elements marked for deletion
 		for (int i = 0; i < FRAME_PURGE_LIST_SIZE; i++) {
@@ -371,16 +372,29 @@ int garbage_collector(unsigned int args, void *arg) {
 			} else
 				break;
 		}
-		frame_purge_clean_idx = (frame_purge_clean_idx + 1) % FRAME_PURGE_FREQ;
-		frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_FREQ;
-		frame_elem_purge_idx = 0;
-		frame_rt_purge_idx = 0;
+		frame_purge_clean_idx = (frame_purge_clean_idx + 1) % FRAME_PURGE_SLOTS;
 #ifndef HAVE_SINGLE_THREADED_GC
 		sceKernelSignalSema(gc_mutex[1], 1);
 	}
 #ifndef HAVE_PTHREAD
 	return sceKernelExitDeleteThread(0);
 #endif
+#endif
+}
+
+void vgl_gc_submit_cycle(void) {
+#ifdef HAVE_SINGLE_THREADED_GC
+	frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_SLOTS;
+	frame_elem_purge_idx = 0;
+	frame_rt_purge_idx = 0;
+	garbage_collector(0, NULL);
+#else
+	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+	frame_purge_idx = (frame_purge_idx + 1) % FRAME_PURGE_SLOTS;
+	frame_elem_purge_idx = 0;
+	frame_rt_purge_idx = 0;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	sceKernelSignalSema(gc_mutex[0], 1);
 #endif
 }
 
@@ -432,8 +446,8 @@ void init_gxm(void) {
 
 #ifndef HAVE_SINGLE_THREADED_GC
 	// Initializing garbage collector
-	gc_mutex[0] = sceKernelCreateSema("vitaGL GC Sema Push", 0, 0, FRAME_PURGE_FREQ, NULL);
-	gc_mutex[1] = sceKernelCreateSema("vitaGL GC Sema Pull", 0, FRAME_PURGE_FREQ, FRAME_PURGE_FREQ, NULL);
+	gc_mutex[0] = sceKernelCreateSema("vitaGL GC Sema Push", 0, 0, 1, NULL);
+	gc_mutex[1] = sceKernelCreateSema("vitaGL GC Sema Pull", 0, 1, 1, NULL);
 #ifdef HAVE_PTHREAD
 	pthread_create(&gc_thread, NULL, garbage_collector, NULL);
 	pthread_setaffinity_np(gc_thread, 4, &gc_thread_affinity);
@@ -916,7 +930,6 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 	frame_start_profiler_cnt = tick;
 #endif
 
-	vgl_framecount++;
 #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
 #ifdef HAVE_DEBUG_INTERFACE
 	vgl_circular_pool_frame_peak = (uint32_t)circular_data_pool_ptr[vgl_circular_idx] - (uint32_t)circular_data_pool[vgl_circular_idx];
@@ -926,11 +939,9 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 #endif
 #ifdef LOG_ERRORS
 	if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx]) {
-		vgl_log("%s:%d Circular pool overrun on frame %u (Total of %u bytes). This can cause performance issues. Consider increasing its size with vglSetCircularPoolSize.\n", __FILE__, __LINE__, vgl_framecount - 1, circular_data_pool_ptr[vgl_circular_idx] - circular_data_pool_limit[vgl_circular_idx]);
+		vgl_log("%s:%d Circular pool overrun on frame %u (Total of %u bytes). This can cause performance issues. Consider increasing its size with vglSetCircularPoolSize.\n", __FILE__, __LINE__, vgl_framecount, circular_data_pool_ptr[vgl_circular_idx] - circular_data_pool_limit[vgl_circular_idx]);
 	}
 #endif
-	vgl_circular_idx = vgl_framecount % gxm_display_buffer_count;
-	circular_data_pool_ptr[vgl_circular_idx] = circular_data_pool[vgl_circular_idx];
 #endif
 
 	// Marking uniform values as dirty at each frame end just to be safe
@@ -1073,6 +1084,11 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 		gxm_front_buffer_index = gxm_back_buffer_index;
 		gxm_back_buffer_index = (gxm_back_buffer_index + 1) % gxm_display_buffer_count;
 	}
+	vgl_framecount++;
+#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+	vgl_circular_idx = vgl_framecount % gxm_display_buffer_count;
+	circular_data_pool_ptr[vgl_circular_idx] = circular_data_pool[vgl_circular_idx];
+#endif
 	needs_scene_reset = GL_TRUE;
 	
 	// Perform resolution change if there's one pending
@@ -1098,12 +1114,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
 
 	// Starting garbage collector job
 	vgl_transfer_wait();
-#ifdef HAVE_SINGLE_THREADED_GC
-	garbage_collector(0, NULL);
-#else
-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
-	sceKernelSignalSema(gc_mutex[0], 1);
-#endif
+	vgl_gc_submit_cycle();
 }
 
 GLboolean vgl_is_scene_open(void) {

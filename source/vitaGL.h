@@ -1326,6 +1326,12 @@ void vglSetupRuntimeShaderCompiler(shark_opt opt_level, int32_t use_fastmath, in
 // Load a precompiled gxp binary to a given shader handle
 void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary, GLsizei length);
 
+// Enable preloading the prewarmed shader pack (shaders_v2.pak) into RAM when opened
+void vglShaderPackEnableRamCache(GLboolean enable);
+
+// Release the RAM-preloaded shader pack blocks (falling back to pread) to reclaim user RAM
+GLboolean vglShaderPackReleaseRamCache(void);
+
 // Perform a display buffer swap. Equivalent of eglSwapBuffers but allows support with Common Dialog.
 void vglSwapBuffers(GLboolean has_commondialog);
 

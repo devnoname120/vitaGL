@@ -47,6 +47,7 @@
 #define FRAME_PURGE_LIST_SIZE 16384 // Number of elements a single frame can hold
 #define FRAME_PURGE_RENDERTARGETS_LIST_SIZE 128 // Number of rendertargets a single frame can hold
 #define FRAME_PURGE_FREQ 4 // Frequency in frames for garbage collection
+#define FRAME_PURGE_SLOTS (FRAME_PURGE_FREQ + 2) // Producer/consumer ring slots (>= FRAME_PURGE_FREQ full swaps before free)
 #define BUFFERS_NUM 256 // Maximum amount of framebuffers objects usable
 #ifdef HAVE_HIGH_FFP_TEXUNITS
 #define FFP_VERTEX_ATTRIBS_NUM 9 // Number of attributes used in ffp shaders
@@ -507,6 +508,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported 
 extern size_t max_vcache_size;
 extern size_t max_fcache_size;
 void vgl_reset_gxm_state_cache(void);
+void vgl_invalidate_fast_elem_cache(const void *buf);
 static inline __attribute__((always_inline)) GLboolean patch_vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
 	int r = vglCreateVertexProgram(id, attr, attr_num, stream, stream_num, prog);
 	if (r || !*prog) {
@@ -782,6 +784,12 @@ typedef struct {
 	const void *store;
 	uint32_t offset, stride, components;
 	const float *mvp; // column-major 4x4
+	const float *bones; // NULL if unskinned; else nbones * 12 floats (3 vec4 rows per bone)
+	uint32_t nbones;
+	const void *bi_store;
+	uint32_t bi_offset, bi_stride, bi_components, bi_size;
+	const void *bw_store;
+	uint32_t bw_offset, bw_stride, bw_size;
 } vgl_io_transform;
 int vgl_index_opt_transform(vgl_io_transform *t);
 // glDrawElements: index runs of the last vgl_index_opt_lookup that survived culling (count -1: draw it whole)
@@ -1027,6 +1035,7 @@ extern uint16_t *default_line_strips_idx_ptr; // sceGxm mapped progressive indic
 extern int garbage_collector(unsigned int args, void *arg); // Garbage collector function
 #endif
 extern SceUID gc_mutex[2]; // Garbage collector mutex
+void vgl_gc_submit_cycle(void);
 extern GLboolean has_cached_mem; // Flag for whether to use cached memory for mempools or not
 extern uint8_t gxm_display_buffer_count; // Display buffers count
 
@@ -1577,4 +1586,5 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
 	}
 }
+extern uint32_t vgl_tex_state_gen;
 #endif

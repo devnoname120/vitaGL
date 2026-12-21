@@ -59,7 +59,7 @@ typedef struct {
 	size_t dropped;
 } vgl_gc_spill_queue;
 
-static vgl_gc_spill_queue frame_purge_spill[FRAME_PURGE_FREQ];
+static vgl_gc_spill_queue frame_purge_spill[FRAME_PURGE_SLOTS];
 
 static void *vgl_gc_metadata_alloc(size_t size) {
 #ifdef HAVE_WRAPPED_ALLOCATORS
@@ -104,7 +104,7 @@ static int vgl_gc_spill_push(vgl_gc_spill_queue *queue, void *ptr) {
 }
 
 static int vgl_gc_release_spill_sentinel(void *ptr, void (*release)(void *)) {
-	for (size_t row = 0; row < FRAME_PURGE_FREQ; row++) {
+	for (size_t row = 0; row < FRAME_PURGE_SLOTS; row++) {
 		vgl_gc_spill_queue *queue = &frame_purge_spill[row];
 		if (ptr != queue)
 			continue;
@@ -133,7 +133,7 @@ static int vgl_gc_release_spill_sentinel(void *ptr, void (*release)(void *)) {
 }
 
 void vgl_gc_mark_dirty(void *ptr) {
-	if (!ptr || (unsigned)frame_purge_idx >= FRAME_PURGE_FREQ)
+	if (!ptr || (unsigned)frame_purge_idx >= FRAME_PURGE_SLOTS)
 		return;
 
 	const int primary_capacity = FRAME_PURGE_LIST_SIZE - 1;
@@ -823,24 +823,23 @@ void vgl_mem_provide_phycont(size_t size_phycont) {
 	if (mempool_size[VGL_MEM_PHYCONT])
 		return;
 
+	size_t aligned_size = VGL_ALIGN(size_phycont, 1024 * 1024);
+	if (!aligned_size)
+		return;
+
 	SceUID mempool_id;
-	mempool_size[VGL_MEM_PHYCONT] = VGL_ALIGN(size_phycont, 1024 * 1024);
 	if (has_cached_mem) {
-		if (mempool_size[VGL_MEM_PHYCONT]) {
-			mempool_id = sceKernelAllocMemBlock("phycont_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, mempool_size[VGL_MEM_PHYCONT], NULL);
-#if defined(HAVE_CUSTOM_HEAP) && !defined(HAVE_SINGLE_THREADED_GC)
-			sceKernelCreateLwMutex(&tm_mutexes[VGL_MEM_PHYCONT], "phycont heap mutex", 0, 0, NULL);
-#endif
-		}
+		mempool_id = sceKernelAllocMemBlock("phycont_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, aligned_size, NULL);
 	} else {
-		if (mempool_size[VGL_MEM_PHYCONT]) {
-			mempool_id = sceKernelAllocMemBlock("phycont_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, mempool_size[VGL_MEM_PHYCONT], NULL);
-#if defined(HAVE_CUSTOM_HEAP) && !defined(HAVE_SINGLE_THREADED_GC)
-			sceKernelCreateLwMutex(&tm_mutexes[VGL_MEM_PHYCONT], "phycont heap mutex", 0, 0, NULL);
-#endif
-		}
+		mempool_id = sceKernelAllocMemBlock("phycont_mempool", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, aligned_size, NULL);
 	}
-	
+	if (mempool_id < 0)
+		return;
+
+	mempool_size[VGL_MEM_PHYCONT] = aligned_size;
+#if defined(HAVE_CUSTOM_HEAP) && !defined(HAVE_SINGLE_THREADED_GC)
+	sceKernelCreateLwMutex(&tm_mutexes[VGL_MEM_PHYCONT], "phycont heap mutex", 0, 0, NULL);
+#endif
 	mempool_addr[VGL_MEM_PHYCONT] = NULL;
 	sceKernelGetMemBlockBase(mempool_id, &mempool_addr[VGL_MEM_PHYCONT]);
 	if (mempool_addr[VGL_MEM_PHYCONT]) {
@@ -868,6 +867,7 @@ void vgl_finish_for_tex_cache(void);
 #endif
 void vgl_gc_drain_after_finish(void);
 extern void vgl_mem_unmap_external_alias(void *base, uint32_t size) __attribute__((weak));
+extern size_t ml_mmap_pages_purge_empty(void) __attribute__((weak));
 uint32_t vgl_mem_shrink(void) {
 	uint32_t freed = 0;
 	void *free_bases[VGL_GROW_MAX_EXTENTS];
@@ -974,10 +974,23 @@ GLboolean vgl_mem_grow_with_floor(size_t size, uint32_t user_floor) {
 				}
 			}
 			if (blk < 0 && info.size_user > 0) {
-				if (block_size > VGL_GROW_STEP) {
+				if ((uint32_t)info.size_user < block_size + user_floor) {
+					int reclaimed = vglShaderPackReleaseRamCache() ? 1 : 0;
+					if (ml_mmap_pages_purge_empty && ml_mmap_pages_purge_empty() > 0)
+						reclaimed = 1;
+					if (reclaimed)
+						sceKernelGetFreeMemorySize(&info);
+				}
+				if (block_size <= 4 * 1024 * 1024 &&
+					(uint32_t)info.size_user >= 4u * 1024u * 1024u + user_floor + 12u * 1024u * 1024u) {
+					blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4 * 1024 * 1024, NULL);
+					if (blk >= 0)
+						alloc_size = 4 * 1024 * 1024;
+				}
+				if (blk < 0 && block_size > VGL_GROW_STEP) {
 					if ((uint32_t)info.size_user >= block_size + user_floor)
 						blk = sceKernelAllocMemBlock("grow_mempool", has_cached_mem ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, block_size, NULL);
-				} else {
+				} else if (blk < 0) {
 					for (unsigned s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
 						uint32_t step = steps[s];
 						if (step > block_size)

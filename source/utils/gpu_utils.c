@@ -797,6 +797,7 @@ void vgl_tex_async_bind_frag(SceGxmContext *ctx, uint32_t unit, texture *tex) {
 	sceGxmSetFragmentTexture(ctx, unit, &tex->proxy_gxm_tex);
 }
 
+
 static void vgl_tex_async_commit(void) {
 	static uint32_t last_commit_frame = UINT32_MAX;
 	if (last_commit_frame == vgl_framecount)
@@ -1638,8 +1639,8 @@ int unsafe_allocator_counter = 0;
 // present no frames and so only reclaim memory here, from stalling. With no
 // delay, the callers must have waited for the GPU themselves.
 static void wait_gc_cycles(void) {
-	sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_FREQ, NULL);
-	sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_FREQ);
+	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+	sceKernelSignalSema(gc_mutex[1], 1);
 }
 
 #endif
@@ -1657,11 +1658,8 @@ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
 #endif
 		vgl_transfer_wait();
 	}
-#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
-	garbage_collector(0, NULL);
-#else
-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
-	sceKernelSignalSema(gc_mutex[0], 1);
+	vgl_gc_submit_cycle();
+#if !(defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD))
 #ifdef HAVE_BIOSHOCK_RENDERER
 	wait_gc_cycles();
 #else
@@ -1673,7 +1671,7 @@ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
 
 	// Iterating for as many as possible max pending garbage collector cycles
-	if (!res && unsafe_allocator_counter < FRAME_PURGE_FREQ) {
+	if (!res && unsafe_allocator_counter < FRAME_PURGE_SLOTS) {
 		res = gpu_alloc_mapped_aligned_unsafe_for_cpu(alignment, size);
 	}
 
@@ -1690,11 +1688,8 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
 	}
-#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
-	garbage_collector(0, NULL);
-#else
-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
-	sceKernelSignalSema(gc_mutex[0], 1);
+	vgl_gc_submit_cycle();
+#if !(defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD))
 #ifdef HAVE_BIOSHOCK_RENDERER
 	wait_gc_cycles();
 #else
@@ -1706,7 +1701,7 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
 	void *res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
 
 	// Iterating for as many as possible max pending garbage collector cycles
-	if (!res && unsafe_allocator_counter < FRAME_PURGE_FREQ) {
+	if (!res && unsafe_allocator_counter < FRAME_PURGE_SLOTS) {
 		res = gpu_alloc_mapped_aligned_unsafe_for_gpu(alignment, size);
 	}
 
@@ -1722,22 +1717,18 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
 // With this flag, full pools and something waiting mean: finish the GPU, run
 // the collector cycle by cycle and try the pools again, before the newlib heap.
 static inline __attribute__((always_inline)) GLboolean gc_has_pending(void) {
-	for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
-		if (frame_purge_list[i][0])
+	for (int i = 0; i < FRAME_PURGE_SLOTS; i++) {
+		if (frame_purge_list[i][0] || frame_rt_purge_list[i][0])
 			return GL_TRUE;
 	}
 	return GL_FALSE;
 }
 
 static void gc_run_cycle(void) {
-#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
-	garbage_collector(0, NULL);
-#else
+	vgl_gc_submit_cycle();
+#if !(defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD))
 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
-	sceKernelSignalSema(gc_mutex[0], 1);
-	// Every cycle queued so far has run once all the slots are back
-	sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_FREQ, NULL);
-	sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_FREQ);
+	sceKernelSignalSema(gc_mutex[1], 1);
 #endif
 }
 
@@ -1747,7 +1738,7 @@ uint32_t vgl_gc_before_extra_mem_hits = 0; // Times a collection made room in th
 static void *gpu_alloc_mapped_aligned_after_gc(size_t alignment, size_t size, GLboolean for_gpu) {
 	if (vgl_is_scene_open() || !gc_has_pending())
 		return NULL;
-	const int max_cycles = FRAME_PURGE_FREQ;
+	const int max_cycles = FRAME_PURGE_SLOTS;
 	vgl_gc_before_extra_mem_runs++;
 	sceGxmFinish(gxm_context);
 	vgl_transfer_wait();
@@ -1763,12 +1754,22 @@ static void *gpu_alloc_mapped_aligned_after_gc(size_t alignment, size_t size, GL
 }
 
 void vgl_gc_drain_after_finish(void) {
-	for (int i = 0; i < FRAME_PURGE_FREQ && gc_has_pending(); i++)
+	for (int i = 0; i < FRAME_PURGE_SLOTS && gc_has_pending(); i++)
 		gc_run_cycle();
 }
 #else
 void vgl_gc_drain_after_finish(void) {}
 #endif
+
+extern void ml_ios_gl_phycont_provide(void) __attribute__((weak));
+static void *vgl_try_lazy_phycont(size_t alignment, size_t size) {
+	static int tried = 0;
+	if (tried || !ml_ios_gl_phycont_provide)
+		return NULL;
+	tried = 1;
+	ml_ios_gl_phycont_provide();
+	return vgl_memalign(alignment, size, VGL_MEM_PHYCONT);
+}
 
 void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 #ifdef HAVE_TEX_CACHE
@@ -1784,8 +1785,11 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
 		return res;
 	}
 #ifdef HAVE_TEX_CACHE
+	res = vgl_try_lazy_phycont(alignment, size);
+	if (res)
+		return res;
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+	if (vgl_mem_grow_with_floor(size + alignment, 12u * 1024u * 1024u)) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 		if (res)
 			return res;
@@ -1887,8 +1891,11 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
 		return res;
 	}
 #ifdef HAVE_TEX_CACHE
+	res = vgl_try_lazy_phycont(alignment, size);
+	if (res)
+		return res;
 #if defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
-	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+	if (vgl_mem_grow_with_floor(size + alignment, 12u * 1024u * 1024u)) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 		if (res)
 			return res;
@@ -2004,7 +2011,10 @@ static void *gpu_alloc_mapped_aligned_for_async_tex(size_t alignment, size_t siz
 	if (res)
 		return res;
 #ifdef HAVE_GC_BEFORE_EXTRA_MEM
-	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+	res = vgl_try_lazy_phycont(alignment, size);
+	if (res)
+		return res;
+	if (vgl_mem_grow_with_floor(size + alignment, 12u * 1024u * 1024u)) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 		if (res)
 			return res;
@@ -2070,7 +2080,7 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 		vgl_gc_before_extra_mem_runs++;
 		sceGxmFinish(gxm_context);
 		vgl_transfer_wait();
-		for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+		for (int i = 0; i < FRAME_PURGE_SLOTS; i++) {
 			gc_run_cycle();
 			res = gpu_alloc_mapped_aligned_for_tex_pools(alignment, size);
 			if (res) {
@@ -2079,7 +2089,10 @@ void *gpu_alloc_mapped_aligned_for_evictable_tex(size_t alignment, size_t size) 
 			}
 		}
 	}
-	if (vgl_mem_grow_with_floor(size + alignment, 24u * 1024u * 1024u)) {
+	res = vgl_try_lazy_phycont(alignment, size);
+	if (res)
+		return res;
+	if (vgl_mem_grow_with_floor(size + alignment, 12u * 1024u * 1024u)) {
 		res = vgl_memalign(alignment, size, VGL_MEM_BUDGET);
 		if (res)
 			return res;

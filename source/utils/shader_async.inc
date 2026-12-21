@@ -863,7 +863,7 @@ static GLboolean shd_async_ensure_worker(void) {
 		return GL_TRUE;
 	shd_worker_thread = sceKernelCreateThread(
 		"vgl-shd-async", shd_worker_main, 0x10000100 + 6, 0x40000, 0,
-		SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+		SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
 	if (shd_worker_thread < 0)
 		return GL_FALSE;
 	sceKernelStartThread(shd_worker_thread, 0, NULL);

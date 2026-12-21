@@ -118,6 +118,19 @@ static shd_fd_t shd_idx_fd = SHD_FD_INVALID;
 static shd_fd_t shd_prewarm_pack_fd = SHD_FD_INVALID;
 static uint64_t shd_prewarm_pack_size = 0;
 static uint8_t shd_prewarm_loaded = 0;
+static uint8_t shd_prewarm_ram_enable = 0;
+static uint8_t *shd_prewarm_ram_buf = NULL;
+static size_t shd_prewarm_ram_size = 0;
+static uint8_t *shd_rw_ram_buf = NULL;
+static size_t shd_rw_ram_size = 0;
+static size_t shd_rw_ram_cap = 0;
+#ifndef VGL_SHADER_PACK_HOST_TEST
+static SceUID shd_prewarm_ram_blk = -1;
+static SceUID shd_rw_ram_blk = -1;
+#endif
+static inline int shd_pack_ram_cache_enabled(void) {
+	return shd_prewarm_ram_enable != 0;
+}
 static uint8_t shd_rw_opened = 0;
 static uint64_t shd_pack_size = 0;
 static uint64_t shd_idx_size = 0;
@@ -140,6 +153,21 @@ static shd_pack_record *shd_pack_find_unlocked(uint64_t hash, int for_insert) {
 }
 
 static void shd_pack_close_unlocked(void) {
+#ifndef VGL_SHADER_PACK_HOST_TEST
+	if (shd_prewarm_ram_blk >= 0) {
+		sceKernelFreeMemBlock(shd_prewarm_ram_blk);
+		shd_prewarm_ram_blk = -1;
+	}
+	if (shd_rw_ram_blk >= 0) {
+		sceKernelFreeMemBlock(shd_rw_ram_blk);
+		shd_rw_ram_blk = -1;
+	}
+#endif
+	shd_prewarm_ram_buf = NULL;
+	shd_prewarm_ram_size = 0;
+	shd_rw_ram_buf = NULL;
+	shd_rw_ram_size = 0;
+	shd_rw_ram_cap = 0;
 	shd_io_close(shd_pack_fd);
 	shd_io_close(shd_idx_fd);
 	shd_io_close(shd_prewarm_pack_fd);
@@ -232,6 +260,24 @@ static void shd_pack_load_prewarm_unlocked(void) {
 			if (vi > 0) {
 				shd_prewarm_pack_fd = pak;
 				shd_prewarm_pack_size = vp;
+#ifndef VGL_SHADER_PACK_HOST_TEST
+				if (shd_prewarm_ram_enable && vp > 0 && vp <= (32u << 20) && shd_prewarm_ram_blk < 0) {
+					SceSize alloc_sz = (SceSize)((vp + 4095u) & ~4095u);
+					SceUID blk = sceKernelAllocMemBlock("vgl_shd_pak", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, alloc_sz, NULL);
+					if (blk >= 0) {
+						void *base = NULL;
+						if (sceKernelGetMemBlockBase(blk, &base) >= 0 && base &&
+						    shd_io_pread_all(pak, base, (uint32_t)vp, 0)) {
+							shd_prewarm_ram_blk = blk;
+							shd_prewarm_ram_buf = (uint8_t *)base;
+							shd_prewarm_ram_size = (size_t)vp;
+							sceClibPrintf("[shd_pack] preloaded %u KiB into RAM\n", (unsigned)(vp >> 10));
+						} else {
+							sceKernelFreeMemBlock(blk);
+						}
+					}
+				}
+#endif
 				return;
 			}
 		} else {
@@ -280,6 +326,26 @@ static int shd_pack_open_unlocked(const char *dir, int for_write) {
 	shd_idx_size = valid_idx_bytes;
 	shd_rw_opened = 1;
 	shd_pack_unusable = 0;
+#ifndef VGL_SHADER_PACK_HOST_TEST
+	if (shd_prewarm_ram_enable && shd_rw_ram_blk < 0 && valid_pak_end <= (8u << 20)) {
+		SceSize alloc_sz = (SceSize)(((size_t)valid_pak_end + (1u << 20) + 4095u) & ~4095u);
+		SceUID blk = sceKernelAllocMemBlock("vgl_shd_rw", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, alloc_sz, NULL);
+		if (blk >= 0) {
+			void *base = NULL;
+			if (sceKernelGetMemBlockBase(blk, &base) >= 0 && base &&
+			    (valid_pak_end == 0 || shd_io_pread_all(pak, base, (uint32_t)valid_pak_end, 0))) {
+				shd_rw_ram_blk = blk;
+				shd_rw_ram_buf = (uint8_t *)base;
+				shd_rw_ram_size = (size_t)valid_pak_end;
+				shd_rw_ram_cap = (size_t)alloc_sz;
+				sceClibPrintf("[shd_pack] preloaded rw %u KiB (cap %u KiB) into RAM\n",
+				              (unsigned)(valid_pak_end >> 10), (unsigned)(alloc_sz >> 10));
+			} else {
+				sceKernelFreeMemBlock(blk);
+			}
+		}
+	}
+#endif
 	return 1;
 }
 
@@ -308,11 +374,13 @@ static __attribute__((unused)) int shd_pack_lookup(const char *dir, uint64_t has
 	return found;
 }
 
-/* Reads a single entry into a freshly allocated buffer via pread (never caches blobs in RAM). */
+/* Reads a single entry into a freshly allocated buffer via RAM cache or pread. */
 static int shd_pack_read_alloc(const char *dir, uint64_t hash, void **out_buf, size_t *out_size) {
 	uint64_t off = 0;
 	uint32_t sz = 0;
 	shd_fd_t fd = SHD_FD_INVALID;
+	int is_prewarm = 0;
+	int have_ram = 0;
 
 	shd_lock_init();
 	shd_lock();
@@ -326,17 +394,37 @@ static int shd_pack_read_alloc(const char *dir, uint64_t hash, void **out_buf, s
 			uint64_t w = r->where & SHD_PACK_WHERE_MASK;
 			off = w >> SHD_PACK_SIZE_BITS;
 			sz = (uint32_t)(w & SHD_PACK_SIZE_MASK);
-			fd = (r->where & SHD_PACK_PREWARM_BIT) ? shd_prewarm_pack_fd : shd_pack_fd;
+			is_prewarm = (r->where & SHD_PACK_PREWARM_BIT) != 0;
+			if (is_prewarm) {
+				fd = shd_prewarm_pack_fd;
+				have_ram = (shd_prewarm_ram_buf && off + sz <= shd_prewarm_ram_size);
+			} else {
+				fd = shd_pack_fd;
+				have_ram = (shd_rw_ram_buf && off + sz <= shd_rw_ram_size);
+			}
 		}
 	}
 	shd_unlock();
 
-	if (fd < 0 || sz == 0)
+	if ((fd < 0 && !have_ram) || sz == 0)
 		return 0;
 	void *buf = shd_alloc(sz);
 	if (!buf)
 		return 0;
-	if (!shd_io_pread_all(fd, buf, sz, off)) {
+
+	int copied = 0;
+	shd_lock();
+	{
+		const uint8_t *ram_base = is_prewarm ? shd_prewarm_ram_buf : shd_rw_ram_buf;
+		const size_t ram_sz = is_prewarm ? shd_prewarm_ram_size : shd_rw_ram_size;
+		if (ram_base && off + sz <= ram_sz) {
+			memcpy(buf, ram_base + off, sz);
+			copied = 1;
+		}
+	}
+	shd_unlock();
+
+	if (!copied && (fd < 0 || !shd_io_pread_all(fd, buf, sz, off))) {
 		shd_dealloc(buf);
 		return 0;
 	}
@@ -456,6 +544,11 @@ static int shd_pack_append_with_alias(const char *dir, uint64_t hash, uint64_t a
 		shd_pack_size = off + size;
 		shd_idx_size += sizeof(rec);
 		shd_pack_stores++;
+		if (shd_rw_ram_buf && off + size <= shd_rw_ram_cap) {
+			memcpy(shd_rw_ram_buf + off, data, size);
+			if (off + size > shd_rw_ram_size)
+				shd_rw_ram_size = (size_t)(off + size);
+		}
 		where = rec.where;
 	}
 	if (alias_hash && alias_hash != hash && where)
@@ -467,5 +560,33 @@ static int shd_pack_append_with_alias(const char *dir, uint64_t hash, uint64_t a
 static __attribute__((unused)) int shd_pack_append(const char *dir, uint64_t hash, const void *data, uint32_t size) {
 	return shd_pack_append_with_alias(dir, hash, 0, data, size);
 }
+
+#ifndef VGL_SHADER_PACK_HOST_TEST
+void vglShaderPackEnableRamCache(GLboolean enable) {
+	shd_prewarm_ram_enable = enable ? 1u : 0u;
+}
+
+GLboolean vglShaderPackReleaseRamCache(void) {
+	shd_lock_init();
+	shd_lock();
+	SceUID b0 = shd_prewarm_ram_blk;
+	SceUID b1 = shd_rw_ram_blk;
+	shd_prewarm_ram_blk = -1;
+	shd_rw_ram_blk = -1;
+	shd_prewarm_ram_buf = NULL;
+	shd_prewarm_ram_size = 0;
+	shd_rw_ram_buf = NULL;
+	shd_rw_ram_size = 0;
+	shd_rw_ram_cap = 0;
+	shd_unlock();
+	if (b0 >= 0) sceKernelFreeMemBlock(b0);
+	if (b1 >= 0) sceKernelFreeMemBlock(b1);
+	if (b0 >= 0 || b1 >= 0) {
+		sceClibPrintf("[shd_pack] released RAM cache for texture pool growth\n");
+		return GL_TRUE;
+	}
+	return GL_FALSE;
+}
+#endif
 
 #endif

@@ -162,9 +162,10 @@ static uint8_t *circular_data_pool_limit;
 uint32_t circular_data_pool_size = CIRCULAR_POOL_SIZE_DEF;
 uint8_t *vgl_reserve_data_pool(uint32_t size) {
 #ifndef CIRCULAR_POOL_SPEEDHACK
-	uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
-	if ((size_t)(circular_data_pool_limit[vgl_circular_idx] - res) >= size) {
-		circular_data_pool_ptr[vgl_circular_idx] = res + size;
+	uint32_t aligned = (size + 15u) & ~15u;
+	uint8_t *res = (uint8_t *)(((uintptr_t)circular_data_pool_ptr[vgl_circular_idx] + 15u) & ~(uintptr_t)15u);
+	if (res <= circular_data_pool_limit[vgl_circular_idx] && (size_t)(circular_data_pool_limit[vgl_circular_idx] - res) >= aligned) {
+		circular_data_pool_ptr[vgl_circular_idx] = res + aligned;
 		return res;
 	}
 	res = (uint8_t *)gpu_alloc_mapped_aligned_for_scratch(MEM_ALIGNMENT, size);
@@ -508,7 +509,7 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
 	}
 
 	// Init purge lists
-	for (int i = 0; i < FRAME_PURGE_FREQ; i++) {
+	for (int i = 0; i < FRAME_PURGE_SLOTS; i++) {
 		frame_purge_list[i][0] = NULL;
 		frame_rt_purge_list[i][0] = NULL;
 	}

@@ -29,10 +29,13 @@
 #define XXH_memset sceClibMemset
 #include "xxhash_utils.h"
 
-#define UNIFORM_CIRCULAR_POOL_SIZE (2 * 1024 * 1024)
+#define UNIFORM_CIRCULAR_POOL_SIZE (4 * 1024 * 1024)
 
 void *vgl_def_frag_buf = NULL;
 void *vgl_def_vert_buf = NULL;
+#ifndef UNIFORM_POOL_FRAME_RING
+#define UNIFORM_POOL_FRAME_RING 1
+#endif
 #ifdef UNIFORM_POOL_FRAME_RING
 static uint8_t *unif_pool[DISPLAY_MAX_BUFFER_COUNT] = {NULL};
 static uint32_t unif_idx[DISPLAY_MAX_BUFFER_COUNT] = {0};
@@ -239,7 +242,10 @@ void vglVertexProgramCacheInvalidate(SceGxmShaderPatcherId id) {
 
 void vglSetupUniformCircularPool() {
 #ifdef UNIFORM_POOL_FRAME_RING
-	for (uint32_t i = 0; i < DISPLAY_MAX_BUFFER_COUNT; i++) {
+	uint32_t pool_count = gxm_display_buffer_count;
+	if (!pool_count || pool_count > DISPLAY_MAX_BUFFER_COUNT)
+		pool_count = DISPLAY_MAX_BUFFER_COUNT;
+	for (uint32_t i = 0; i < pool_count; i++) {
 		if (!unif_pool[i])
 			unif_pool[i] = gpu_alloc_mapped_for_cpu(UNIFORM_CIRCULAR_POOL_SIZE);
 #else
@@ -250,8 +256,11 @@ void vglSetupUniformCircularPool() {
 }
 
 void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+	size = size ? ((size + 15u) & ~15u) : 16u;
 #ifdef UNIFORM_POOL_FRAME_RING
 	vglUniformPoolSelectFrame();
+	if (!unif_pool[unif_slot])
+		unif_pool[unif_slot] = gpu_alloc_mapped_for_cpu(UNIFORM_CIRCULAR_POOL_SIZE);
 	uint8_t *pool = unif_pool[unif_slot];
 	uint32_t *idx = &unif_idx[unif_slot];
 #endif

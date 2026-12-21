@@ -1810,8 +1810,11 @@ void glCreateTextures(GLenum target, GLsizei n, GLuint *textures) {
 	glGenTextures(n, textures);
 }
 
+uint32_t vgl_tex_state_gen = 1;
+
 void glBindTexture(GLenum target, GLuint texture) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 #ifdef HAVE_DLISTS
 	// Enqueueing function to a display list if one is being compiled
@@ -1846,6 +1849,7 @@ void glBindTexture(GLenum target, GLuint texture) {
 
 void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 #ifndef SKIP_ERROR_HANDLING
 	// Error handling
@@ -1925,6 +1929,7 @@ void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
 
 void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2059,6 +2064,7 @@ void glTextureImage1D(GLuint tex_id, GLint level, GLint internalFormat, GLsizei 
 
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {	
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2071,6 +2077,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
 
 void glTextureSubImage2D(GLuint tex_id, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	texture *tex = &texture_slots[tex_id];
 	
@@ -2100,6 +2107,7 @@ void glTextureSubImage1D(GLuint tex_id, GLint level, GLint xoffset, GLsizei widt
 
 void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalFormat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2112,6 +2120,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalFormat, G
 
 void glCompressedTextureImage2D(GLuint tex_id, GLint level, GLenum internalFormat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	texture *tex = &texture_slots[tex_id];
 	
@@ -2150,6 +2159,7 @@ void glColorTable(GLenum target, GLenum internalformat, GLsizei width, GLenum fo
 
 void glTexParameteri(GLenum target, GLenum pname, GLint param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2162,6 +2172,7 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param) {
 
 void glTextureParameteri(GLuint tex_id, GLenum pname, GLint param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	texture *tex = &texture_slots[tex_id];
 	
@@ -2171,6 +2182,7 @@ void glTextureParameteri(GLuint tex_id, GLenum pname, GLint param) {
 
 void glTexParameterx(GLenum target, GLenum pname, GLfixed param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2183,6 +2195,7 @@ void glTexParameterx(GLenum target, GLenum pname, GLfixed param) {
 
 void glTextureParameterx(GLuint tex_id, GLenum pname, GLfixed param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	texture *tex = &texture_slots[tex_id];
 	
@@ -2192,6 +2205,7 @@ void glTextureParameterx(GLuint tex_id, GLenum pname, GLfixed param) {
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2204,6 +2218,7 @@ void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
 
 void glTextureParameterf(GLuint tex_id, GLenum pname, GLfloat param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	texture *tex = &texture_slots[tex_id];
 	
@@ -2213,6 +2228,7 @@ void glTextureParameterf(GLuint tex_id, GLenum pname, GLfloat param) {
 
 void glTexParameteriv(GLenum target, GLenum pname, GLint *param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2225,6 +2241,7 @@ void glTexParameteriv(GLenum target, GLenum pname, GLint *param) {
 
 void glTextureParameteriv(GLuint tex_id, GLenum pname, GLint *param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	texture *tex = &texture_slots[tex_id];
 	
@@ -2251,6 +2268,7 @@ void glActiveTexture(GLenum texture) {
 
 void glGenerateMipmap(GLenum target) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture_unit *tex_unit = &texture_units[server_texture_unit];
@@ -2293,6 +2311,7 @@ void glGenerateMipmap(GLenum target) {
 
 void glGenerateTextureMipmap(GLuint target) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	texture *tex = &texture_slots[target];
@@ -2627,6 +2646,7 @@ void glDeleteSamplers(GLsizei n, const GLuint *smp) {
 
 void glBindSampler(GLuint unit, GLuint smp) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 #ifndef SKIP_ERROR_HANDLING
 	if (unit >= COMBINED_TEXTURE_IMAGE_UNITS_NUM) {
@@ -2638,6 +2658,7 @@ void glBindSampler(GLuint unit, GLuint smp) {
 
 void glSamplerParameteri(GLuint target, GLenum pname, GLint param) {
 	THREAD_SAFE()
+	vgl_tex_state_gen++;
 
 	// Setting some aliases to make code more readable
 	sampler *smp = (sampler *)target;
