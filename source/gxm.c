@@ -277,12 +277,22 @@ static void display_queue_callback(const void *callbackData) {
 	if (vgl_display_cb)
 		vgl_display_cb(cb_data->addr);
 
+	// Keep sceDisplaySetFrameBuf past the previous VBlank latch window
+	static uint64_t last_vblank_us;
+	if (vsync_interval && last_vblank_us) {
+		uint64_t elapsed = sceKernelGetProcessTimeWide() - last_vblank_us;
+		if (elapsed < 2000u)
+			sceKernelDelayThread((SceUInt)(2000u - elapsed));
+	}
+
 	// Setting sceDisplay framebuffer
 	sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
 
 	// Performing VSync if enabled
-	if (vsync_interval)
+	if (vsync_interval) {
 		sceDisplayWaitVblankStartMulti(vsync_interval);
+		last_vblank_us = sceKernelGetProcessTimeWide();
+	}
 
 	if (vgl_display_complete_cb)
 		vgl_display_complete_cb(cb_data->sequence);
