@@ -359,7 +359,8 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
 	if (offset != 0) {
 		switch (t) {
 			case SCE_GXM_PARAMETER_TYPE_F32:
-				uniformBuffer += (componentCount < 3 ? 8 : 16) * offset;
+				// ShaccCg packs F32 scalar and vec2 arrays, vec3 ones use 16 bytes per element
+				uniformBuffer += (componentCount < 3 ? componentCount * 4 : 16) * offset;
 				break;
 			case SCE_GXM_PARAMETER_TYPE_U32:
 			case SCE_GXM_PARAMETER_TYPE_S32:
@@ -402,10 +403,10 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
 		} else {
 			switch (t) {
 			case SCE_GXM_PARAMETER_TYPE_F32:
-				if (componentCount == 2 || componentCount == 4) {
+				if (componentCount != 3) {
 					vgl_uniform_copy(uniformBuffer, sourceData, componentCount * 4 * count);
 				} else {
-					uint32_t align_size = componentCount == 1 ? 8 : 16;
+					const uint32_t align_size = 16;
 					float *src = (float *)sourceData;
 					for (int i = 0; i < count; i++) {
 						vgl_uniform_copy(uniformBuffer, src, componentCount * 4);
@@ -467,7 +468,7 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
 		case SCE_GXM_PARAMETER_TYPE_F32:
 			{
 				// We support only S32 and F32 as input, so if we fall in slow path, input is surely S32
-				decode_unif_component_simple(componentCount < 3 ? 2 : 4, int32_t, float)
+				decode_unif_component_simple(componentCount < 3 ? componentCount : 4, int32_t, float)
 			}
 			break;
 		case SCE_GXM_PARAMETER_TYPE_F16:
