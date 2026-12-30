@@ -237,7 +237,9 @@ void vgl_tex_note_2d_ui_draw(texture *tex) {
 	if (depth_test_state && (cur_vao->vertex_attrib_vbo[0] || tex->mip_count > 1))
 		return;
 	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
-	if ((fmt & 0x9F000000u) != SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8)
+	// Font pages and menu art may be compressed or single channel: those have no mips and
+	// are drawn without depth testing, unlike the scene's textures
+	if ((fmt & 0x9F000000u) != SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 && (depth_test_state || tex->mip_count > 1))
 		return;
 	uint32_t w = sceGxmTextureGetWidth(&tex->gxm_tex);
 	uint32_t h = sceGxmTextureGetHeight(&tex->gxm_tex);
