@@ -574,10 +574,37 @@ void init_display_color_surfaces(GLboolean is_swap) {
 	}
 }
 
+#ifdef DEPTH_STENCIL_HACK
+// Memory for the depth and stencil of a partial render (vglSetDepthSpillSamples).
+// Fragment jobs run one after another and a scene's depth does not outlive it,
+// so all render targets share it.
+static uint32_t depth_spill_samples = 0;
+static uint8_t *depth_spill = NULL;
+
+static uint8_t *depth_spill_for(unsigned int samples) {
+	if (depth_spill_samples && !depth_spill) {
+		const SceSize size = VGL_ALIGN(5 * depth_spill_samples, 4096);
+		SceUID block = sceKernelAllocMemBlock("vgl_depth_spill", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, NULL);
+		void *base = NULL;
+		if (block >= 0 && sceKernelGetMemBlockBase(block, &base) >= 0 && sceGxmMapMemory(base, size, SCE_GXM_MEMORY_ATTRIB_RW) >= 0) {
+			depth_spill = base;
+		} else {
+			if (block >= 0)
+				sceKernelFreeMemBlock(block);
+			depth_spill_samples = 0;
+		}
+	}
+	return samples <= depth_spill_samples ? depth_spill : NULL;
+}
+
+void vglSetDepthSpillSamples(uint32_t samples) {
+	depth_spill_samples = samples;
+}
+#endif
+
 static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil, SceGxmMultisampleMode samples) {
 	// Calculating sizes for depth and stencil surfaces
 	unsigned int depth_stencil_width = VGL_ALIGN(w, SCE_GXM_TILE_SIZEX);
-#ifndef DEPTH_STENCIL_HACK
 	unsigned int depth_stencil_height = VGL_ALIGN(h, SCE_GXM_TILE_SIZEY);
 	unsigned int depth_stencil_samples = depth_stencil_width * depth_stencil_height;
 	if (samples == SCE_GXM_MULTISAMPLE_2X) {
@@ -586,6 +613,9 @@ static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencil
 		depth_stencil_samples *= 4;
 	}
 
+#ifdef DEPTH_STENCIL_HACK
+	uint8_t *spill = depth_spill_for(depth_stencil_samples);
+#else
 	// Allocating depth surface
 	void *depth_buffer = gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, 4 * depth_stencil_samples);
 
@@ -607,7 +637,7 @@ static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencil
 		samples == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width,
 #ifdef DEPTH_STENCIL_HACK
 		// Vita's GPU can run without actual depth/stencil memory as far as no partial rendering is hit
-		NULL, NULL);
+		spill, spill && has_stencil ? spill + 4 * depth_stencil_samples : NULL);
 #else
 		depth_buffer, stencil_buffer);
 #endif

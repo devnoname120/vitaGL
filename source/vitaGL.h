@@ -1281,6 +1281,9 @@ void vglSetFragmentBufferSize(uint32_t size);
 // Setup the parameter buffer size of sceGxm. Must be called before vglInit*. Default value: SCE_GXM_DEFAULT_PARAMETER_BUFFER_SIZE.
 void vglSetParamBufferSize(uint32_t size);
 
+// With DEPTH_STENCIL_HACK: allocate (and share between all render targets) depth and stencil memory for partial renders of up to this many samples, 5 bytes each. Must be called before vglInit*. Default value: 0, a partial render then faults.
+void vglSetDepthSpillSamples(uint32_t samples);
+
 // Change the currently used semantics binding resolution mode for the GLSL translator. Default value: VGL_MODE_POSTPONED.
 void vglSetSemanticBindingMode(GLenum mode);
 
