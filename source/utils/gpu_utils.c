@@ -220,6 +220,7 @@ void vgl_tex_cache_census(uint32_t out[12]);
 static GLboolean tex_cache_eligible(texture *tex, int pass);
 uint32_t vgl_tex_cache_evictions = 0, vgl_tex_cache_evicted_kib = 0, vgl_tex_cache_writes = 0;
 uint32_t vgl_tex_cache_restores = 0, vgl_tex_cache_restored_kib = 0, vgl_tex_cache_failures = 0;
+uint32_t vgl_tex_cache_bad_records = 0; // Records of an earlier session without their data
 uint32_t vgl_tex_cache_evict_ms = 0, vgl_tex_cache_restore_ms = 0;
 static uint32_t tex_cache_upload_seq = 0;
 
@@ -234,6 +235,13 @@ static uint32_t tex_win_fail_frame = UINT32_MAX, tex_win_fail_seq = UINT32_MAX, 
 void vgl_tex_note_2d_ui_draw(texture *tex) {
 	if (!tex || tex == &texture_slots[0] || tex->is_ui_tex)
 		return;
+#ifdef HAVE_BIOSHOCK_RENDERER
+	// Its HUD is drawn from buffer objects, depth tested and with DXT atlases of up to 2 MiB:
+	// those need one free block to come back, so once evicted the HUD could stay invisible.
+	// Two-sided translucent scenery is drawn the same way; TEX_CACHE_UI_FRAMES frees it later
+	if (tex->mip_count <= 1)
+		tex->is_ui_tex = 1;
+#else
 	if (depth_test_state && (cur_vao->vertex_attrib_vbo[0] || tex->mip_count > 1))
 		return;
 	SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
@@ -245,6 +253,7 @@ void vgl_tex_note_2d_ui_draw(texture *tex) {
 	uint32_t h = sceGxmTextureGetHeight(&tex->gxm_tex);
 	if (w >= 128u && h >= 128u)
 		tex->is_ui_tex = 1;
+#endif
 }
 
 static void tex_cache_unlink_keep_backoff(texture *tex) {
@@ -304,6 +313,8 @@ static SceUID tex_cache_pack = -1, tex_cache_index = -1;
 static uint64_t tex_cache_pack_size = 0, tex_cache_index_size = 0;
 static tex_cache_record tex_cache_table[TEX_CACHE_TABLE_SIZE];
 static uint32_t tex_cache_table_used = 0;
+// Records of an earlier session whose data was not looked at yet
+static uint32_t tex_cache_unverified[TEX_CACHE_TABLE_SIZE / 32];
 static GLboolean tex_cache_unusable = GL_FALSE;
 static uint8_t tex_cache_bounce[128 * 1024] __attribute__((aligned(64)));
 static char tex_cache_pack_path[300];
@@ -945,10 +956,14 @@ static GLboolean tex_cache_open(void) {
 			if (!size || (chunk[i].where >> 24) + sizeof(tex_pack_hdr) > (uint64_t)pack_size)
 				continue;
 			tex_cache_record *r = tex_cache_find(chunk[i].hash, size, GL_TRUE);
-			if (r && !r->where) {
-				*r = chunk[i];
+			if (!r)
+				continue;
+			// The later record of the same content replaces one found to be bad
+			if (!r->where)
 				tex_cache_table_used++;
-			}
+			*r = chunk[i];
+			uint32_t at_slot = (uint32_t)(r - tex_cache_table);
+			tex_cache_unverified[at_slot / 32] |= 1u << (at_slot % 32);
 		}
 		at += got;
 	}
@@ -998,6 +1013,46 @@ static void tex_cache_append_index_locked(tex_cache_record rec) {
 		tex_cache_flush_index_locked();
 }
 
+// Whether the content of a record is in the pack. After a power cut or a crash the index can
+// have records past the end of the pack; the next session writes other textures there, and
+// from then on the records look valid. A texture evicted to such a record never came back.
+// So the first use of a record of an earlier session compares the header and both ends
+static GLboolean tex_cache_record_good(tex_cache_record *r, const void *data, uint32_t size) {
+	uint32_t slot = (uint32_t)(r - tex_cache_table), bit = 1u << (slot % 32);
+	if (!r->where)
+		return GL_FALSE;
+	if (!(tex_cache_unverified[slot / 32] & bit))
+		return GL_TRUE;
+	tex_cache_unverified[slot / 32] &= ~bit; // Good, or about to be replaced
+	struct {
+		tex_pack_hdr hdr;
+		uint8_t data[56];
+	} head;
+	uint8_t tail[64];
+	SceOff off = (SceOff)(r->where >> 24);
+	if (size >= sizeof(tail) && sceIoPread(tex_cache_pack, &head, sizeof(head), off) == (int)sizeof(head)) {
+		if (head.hdr.magic == TEX_PACK_MAGIC_LZ4 && head.hdr.payload && head.hdr.payload < size)
+			return GL_TRUE;
+		if (head.hdr.magic == TEX_PACK_MAGIC_RAW && head.hdr.payload == size &&
+			!memcmp(head.data, data, sizeof(head.data)) &&
+			sceIoPread(tex_cache_pack, tail, sizeof(tail), off + (SceOff)(sizeof(tex_pack_hdr) + size - sizeof(tail))) == (int)sizeof(tail) &&
+			!memcmp(tail, (const uint8_t *)data + size - sizeof(tail), sizeof(tail)))
+			return GL_TRUE;
+	}
+	tex_cache_unverified[slot / 32] |= bit; // Until the new copy is written
+	vgl_tex_cache_bad_records++;
+	return GL_FALSE;
+}
+
+// The new copy of a content is written: enter it in the table
+static void tex_cache_enter(tex_cache_record *r, tex_cache_record record) {
+	uint32_t slot = (uint32_t)(r - tex_cache_table);
+	if (!r->where)
+		tex_cache_table_used++;
+	*r = record;
+	tex_cache_unverified[slot / 32] &= ~(1u << (slot % 32));
+}
+
 // Stores a block unless one with this content is stored already; where it is, or 0
 static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compress) {
 	if (size > TEX_CACHE_MAX_SIZE || !tex_cache_open())
@@ -1013,7 +1068,7 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 				free(raw_buf);
 				return 0;
 			}
-			if (r->where) {
+			if (tex_cache_record_good(r, raw_buf + sizeof(tex_pack_hdr), size)) {
 				free(raw_buf);
 				return r->where;
 			}
@@ -1047,8 +1102,7 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 				if (!ok)
 					return 0;
 			}
-			*r = record;
-			tex_cache_table_used++;
+			tex_cache_enter(r, record);
 			tex_cache_pack_size += (uint64_t)((total + 15u) & ~15u);
 			vgl_tex_cache_writes++;
 			return record.where;
@@ -1058,7 +1112,7 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 	tex_cache_record *r = tex_cache_find(hash, size, GL_TRUE);
 	if (!r)
 		return 0;
-	if (r->where)
+	if (tex_cache_record_good(r, data, size))
 		return r->where;
 	if (__atomic_load_n(&tex_wb_stalled, __ATOMIC_ACQUIRE) ||
 		tex_cache_table_used >= TEX_CACHE_TABLE_SIZE * 3 / 4 || tex_cache_pack_size + size + sizeof(tex_pack_hdr) > TEX_CACHE_PACK_LIMIT)
@@ -1109,8 +1163,7 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 		return 0;
 	}
 	tex_cache_record record = {hash, tex_cache_pack_size << 24 | size};
-	*r = record;
-	tex_cache_table_used++;
+	tex_cache_enter(r, record);
 	tex_cache_pack_size += (uint64_t)((sizeof(hdr) + hdr.payload + 15u) & ~15u);
 	vgl_tex_cache_writes++;
 	tex_cache_append_index_locked(record);
@@ -1126,13 +1179,24 @@ static uint64_t tex_cache_store(const void *data, uint32_t size, GLboolean compr
 // so far has completed, so any texture may go whenever it was drawn last.
 // write_cb is only the upload's format conversion: it says nothing about the memory
 #define TEX_CACHE_PASSES 5
+// How long a UI texture that is no longer drawn keeps its protection
+#define TEX_CACHE_UI_FRAMES 1800u
+#if defined(HAVE_BIOSHOCK_RENDERER) && defined(HAVE_CUSTOM_HEAP) && defined(HAVE_GC_BEFORE_EXTRA_MEM)
+static GLboolean tex_has_home(const texture *tex);
+#else
+#define tex_has_home(tex) GL_FALSE
+#endif
 static GLboolean tex_cache_eligible(texture *tex, int pass) {
-	if (tex == &texture_slots[0])
+	if (tex == &texture_slots[0] || tex_has_home(tex))
 		return GL_FALSE;
 	if (!tex->data || tex->status != TEX_VALID || tex->ref_counter || tex->palette_data || tex->faces_counter || tex->dirty)
 		return GL_FALSE;
-	if (pass < 4 && tex->is_ui_tex)
-		return GL_FALSE;
+	if (pass < 4 && tex->is_ui_tex) {
+#ifdef HAVE_BIOSHOCK_RENDERER
+		if (tex->last_frame >= OBJ_CACHED || vgl_framecount - tex->last_frame <= TEX_CACHE_UI_FRAMES)
+#endif
+			return GL_FALSE;
+	}
 	if (pass == 4) {
 		if (!tex_cache_idle || tex->last_frame >= OBJ_CACHED)
 			return GL_FALSE;
@@ -2275,8 +2339,98 @@ void gpu_alloc_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, 
 // heap_alloc_top includes trailing alignment bytes in the usable size.
 // Eviction hashes that whole block. Clear only the tail of a fresh upload
 // allocation so the same texture does not generate a new key on each load.
-static inline void *tex_alloc_upload(size_t size) {
+#if defined(HAVE_BIOSHOCK_RENDERER) && defined(HAVE_TEX_CACHE) && defined(HAVE_CUSTOM_HEAP) && defined(HAVE_GC_BEFORE_EXTRA_MEM)
+// Every BioShock level uploads the HUD's two DXT5 atlases (2048x1024 and 1024x1024) again, at
+// the end of its load, when no 2 MiB may be left in one piece. They always get the same
+// memory: taken at the first upload and never given back to the pools
+static struct {
+	void *base;
+	uint32_t size;
+	volatile uint32_t used;
+} tex_homes[2] = {{NULL, 2048 * 1024, 0}, {NULL, 1024 * 1024, 0}};
+
+GLboolean vgl_tex_home_release(void *ptr) {
+	for (int i = 0; i < 2; i++) {
+		if (ptr == tex_homes[i].base) {
+			__atomic_store_n(&tex_homes[i].used, 0u, __ATOMIC_RELEASE);
+			return GL_TRUE;
+		}
+	}
+	return GL_FALSE;
+}
+
+static GLboolean tex_has_home(const texture *tex) {
+	return tex->data == tex_homes[0].base || tex->data == tex_homes[1].base;
+}
+
+static void *tex_home_take(SceGxmTextureFormat format, uint32_t size) {
+	static GLboolean tried = GL_FALSE;
+	if (!tried) {
+		tried = GL_TRUE;
+		for (int i = 0; i < 2; i++)
+			tex_homes[i].base = gpu_alloc_mapped_aligned_for_tex_pools(MEM_ALIGNMENT, tex_homes[i].size);
+	}
+	if (format != SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR)
+		return NULL;
+	for (int i = 0; i < 2; i++) {
+		if (!tex_homes[i].base || tex_homes[i].size != size)
+			continue;
+		// The atlas of the level before may still wait for the frames that read it
+		if (__atomic_load_n(&tex_homes[i].used, __ATOMIC_ACQUIRE) && !vgl_is_scene_open() && gc_has_pending()) {
+			sceGxmFinish(gxm_context);
+			vgl_transfer_wait();
+			vgl_gc_drain_after_finish();
+		}
+		if (!__atomic_exchange_n(&tex_homes[i].used, 1u, __ATOMIC_ACQ_REL))
+			return tex_homes[i].base;
+	}
+	return NULL;
+}
+#else
+#define tex_home_take(format, size) NULL
+#endif
+
+#ifdef HAVE_TEX_CACHE
+uint32_t vgl_tex_uploads_cached = 0;
+// No memory for an upload whose data is already as the GPU reads it: into the cache file, as
+// if it had been uploaded and evicted. The first draw brings it back
+static GLboolean tex_upload_to_cache(texture *tex, uint32_t w, uint32_t h, uint32_t mips, SceGxmTextureFormat format, const void *data, uint32_t size) {
+	if (!data || size < TEX_CACHE_MIN_SIZE || texture_slots[0].status != TEX_VALID || (uintptr_t)texture_slots[0].data <= 1u)
+		return GL_FALSE;
+	uint64_t where = tex_cache_store(data, size, GL_FALSE);
+	if (!where)
+		return GL_FALSE;
+	vglInitSwizzledTexture(&tex->gxm_tex, vglGetTexData(&texture_slots[0].gxm_tex), format, w, h, tex->use_mips ? mips : 0);
+	tex->mip_count = mips;
+	tex->palette_data = NULL;
+	tex->status = TEX_VALID;
+	tex->data = (void *)1;
+	tex->hash = where;
+	tex->last_frame = OBJ_CACHED;
+	tex->upload_frame = 0;
+	tex->proxy_slot = 0xFFFFu;
+	tex->async_state = 0;
+	__atomic_add_fetch(&tex->async_gen, 1u, __ATOMIC_ACQ_REL);
+	vgl_tex_uploads_cached++;
+	return GL_TRUE;
+}
+#else
+#define tex_upload_to_cache(tex, w, h, mips, format, data, size) GL_FALSE
+#endif
+
+// may_fail: the caller has another way
+static void *tex_alloc_upload_or(size_t size, GLboolean may_fail) {
 	void *data = gpu_alloc_mapped_for_evictable_tex(size);
+#if defined(HAVE_TEX_CACHE) && defined(HAVE_GROW_POOL) && defined(HAVE_CUSTOM_HEAP)
+	if (!data && may_fail)
+		return NULL;
+	// An upload that fails is lost for good, the application has given its copy away: take
+	// from the reserve
+	if (!data && vgl_mem_grow_with_floor(size + MEM_ALIGNMENT, 4u * 1024u * 1024u))
+		data = vgl_memalign(MEM_ALIGNMENT, size, VGL_MEM_BUDGET);
+	if (!data)
+		vgl_tex_cache_failures++;
+#endif
 #if defined(HAVE_BIOSHOCK_RENDERER) && defined(HAVE_TEX_CACHE) && defined(HAVE_CUSTOM_HEAP)
 	if (data && size >= TEX_CACHE_MIN_SIZE) {
 		size_t usable = vgl_mem_block_usable(data);
@@ -2286,6 +2440,7 @@ static inline void *tex_alloc_upload(size_t size) {
 #endif
 	return data;
 }
+#define tex_alloc_upload(size) tex_alloc_upload_or(size, GL_FALSE)
 
 void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const void *data, texture *tex, uint8_t src_bpp, uint32_t (*read_cb)(void *), void (*write_cb)(void *, uint32_t), GLboolean fast_store) {
 	// If there's already a texture in passed texture object we first dealloc it
@@ -2609,7 +2764,14 @@ void gpu_alloc_preswizzled_mipchain(uint32_t w, uint32_t h, uint32_t num_mips, S
 	if (!total_size || total_size != expected_size)
 		return;
 
-	void *texture_data = tex_alloc_upload(total_size);
+	void *texture_data = num_mips == 1u ? tex_home_take(format, total_size) : NULL;
+	if (!texture_data)
+		texture_data = tex_alloc_upload_or(total_size, GL_TRUE);
+	if (!texture_data) {
+		if (tex_upload_to_cache(tex, w, h, num_mips, format, data, total_size))
+			return;
+		texture_data = tex_alloc_upload(total_size);
+	}
 	if (!texture_data)
 		return;
 
@@ -2694,7 +2856,13 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 		mip_count = mip_level;
 		tex_width = w;
 		tex_height = h;
-		texture_data = tex_alloc_upload(tex_size);
+		texture_data = tex_alloc_upload_or(tex_size, GL_TRUE);
+		if (!texture_data) {
+			GLboolean as_is = !uncompressed && format >= SCE_GXM_TEXTURE_FORMAT_PVRT2BPP_ABGR && format <= SCE_GXM_TEXTURE_FORMAT_PVRT4BPP_1BGR && (int)image_size == tex_size;
+			if (as_is && tex_upload_to_cache(tex, w, h, 1, format, data, tex_size))
+				return;
+			texture_data = tex_alloc_upload(tex_size);
+		}
 	}
 
 	// Initializing texture data buffer

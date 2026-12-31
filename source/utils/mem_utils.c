@@ -1203,6 +1203,11 @@ void vgl_free(void *ptr) {
 
 	if (vgl_gc_release_spill_sentinel(ptr, vgl_free))
 		return;
+#if defined(HAVE_BIOSHOCK_RENDERER) && defined(HAVE_TEX_CACHE) && defined(HAVE_CUSTOM_HEAP) && defined(HAVE_GC_BEFORE_EXTRA_MEM)
+	extern GLboolean vgl_tex_home_release(void *ptr);
+	if (vgl_tex_home_release(ptr))
+		return;
+#endif
 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
 	if (type == (vglMemType)-1)
 		type = VGL_MEM_EXTERNAL;
